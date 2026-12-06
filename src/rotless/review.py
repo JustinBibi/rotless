@@ -15,10 +15,11 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .config import RotlessConfig
+from .fs_atomic import find_git_context
 from .models import ReviewCandidate
 from .store import connect_ro, connect_rw, get_review_decision, set_review_decision
 from .sync import maybe_auto_sync
-from .text_utils import parse_iso_datetime
+from .text_utils import contains_local_abs_path, parse_iso_datetime
 from .trace_audit import scan_candidates
 from .vault import DuplicateCardError, add_card, supersede_card
 
@@ -109,6 +110,21 @@ def _record_decision(
         conn.close()
 
 
+def _safe_local_source_ref(source_ref: str, cwd: Path | None) -> str:
+    ref = (source_ref or "").strip()
+    if not ref or not contains_local_abs_path(ref):
+        return ref
+    git_ctx = find_git_context(cwd)
+    if git_ctx is not None:
+        try:
+            ref_path = Path(ref).expanduser()
+            if ref_path.is_absolute() and ref_path.resolve().is_relative_to(git_ctx[0].resolve()):
+                return ref
+        except (OSError, ValueError):
+            pass
+    return ""
+
+
 def _save_candidate(
     cfg: RotlessConfig,
     cand: ReviewCandidate,
@@ -121,6 +137,7 @@ def _save_candidate(
     tags: list[str] | None = None,
     body: str | None = None,
 ) -> dict[str, Any]:
+    effective_ref = _safe_local_source_ref(cand.source_ref, cwd) if local else cand.source_ref
     return add_card(
         cfg,
         body or cand.body,
@@ -131,7 +148,7 @@ def _save_candidate(
         cwd=cwd,
         verified=True,
         source_session=cand.source_session,
-        source_ref=cand.source_ref,
+        source_ref=effective_ref,
         force=force,
         allow_redacted=allow_redacted,
     )

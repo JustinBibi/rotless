@@ -9,7 +9,7 @@ from pathlib import Path
 from rotless.config import RotlessConfig
 from rotless.lint import fix_lint_issues, run_lint
 from rotless.sync import run_sync
-from rotless.vault import add_card
+from rotless.vault import add_card, supersede_card
 
 
 def test_lint_flags_stale_broken_unicode_and_permissions(
@@ -80,3 +80,16 @@ def test_lint_fix_dry_run_and_apply(cfg: RotlessConfig, fake_git_repo: Path) -> 
     assert applied["report"]["invisible_unicode"] == []
     assert applied["report"]["status_mismatches"] == []
     assert applied["report"]["insecure_permissions"] == []
+
+
+def test_lint_ignores_staleness_on_superseded_verified_card(cfg: RotlessConfig) -> None:
+    import time
+
+    old = add_card(cfg, "Legacy verified card.", tags="sqlite", verified=True, stale_after="2099-01-01")
+    time.sleep(1.1)
+    sup = supersede_card(cfg, old["card_id"], new_content="Modern verified card.", apply=True)
+    assert sup["applied"]
+    report = run_lint(cfg)
+    assert report["stale_verifications"] == []
+    assert report["stale_notes"] == []
+    assert report["is_healthy"]

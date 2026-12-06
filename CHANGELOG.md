@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.1 (2026-12-06)
+
+- **Lint & Verify Deadlock Fix**: `rotless lint` now skips `stale_notes` and `stale_verifications` checks on `superseded`/`deprecated`/`archived` cards so superseded verified cards no longer cause an unresolvable lint failure.
+- **Project-Relative `source_ref` Handling**: `rotless add --local` now allows workstation paths that resolve inside the current git repository (which are safely relativized on write), and `rotless review` `[l]ocal-save` strips external historical `source_ref` paths while keeping content/title checks fail-closed.
+- **`promote` Atomicity & Metadata Fidelity**: `rotless promote` now preserves custom frontmatter keys, refreshes `verified_at` when promoting a valid verified card, and rolls back newly written project files if a mid-operation CAS conflict occurs.
+- **Exact-Path Auto-Sync Detection**: `maybe_auto_sync` now compares normalized file path sets and per-file `mtime` values so branch switches with identical file counts and older timestamps are reliably detected.
+- **CLI Error Hygiene**: `rotless verify` and `rotless lint --fix --apply` now catch `CASConflictError` cleanly with exit code `2`.
+
 ## 0.2.0 (2026-12-06)
 
 - **Warmup Body Fidelity & Speed**: Replaced unordered SQLite `GROUP_CONCAT` in `warmup` with metadata-first selection and confined Markdown disk reads (plus ordered overlap-stitching fallback), eliminating chunk overlap duplication and accelerating `warmup` at scale.

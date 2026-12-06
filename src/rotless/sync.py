@@ -14,6 +14,7 @@ from .store import (
     connect_rw,
     delete_document,
     get_existing_doc_hashes,
+    get_existing_doc_paths,
     get_sync_meta,
     is_project_trusted,
     list_registered_projects,
@@ -115,25 +116,34 @@ def run_sync(
         return summary
 
 
+def _norm_path(path_str: str) -> str:
+    try:
+        return str(Path(path_str).resolve())
+    except OSError:
+        return path_str
+
+
 def _dir_needs_sync(
     mem_dir: Path,
-    existing_docs: dict[str, tuple[str, float]],
+    existing_path_mtimes: dict[str, float],
     *,
     max_files: int = 2000,
     max_bytes: int = 262144,
 ) -> bool:
     if not mem_dir.is_dir():
-        return bool(existing_docs)
+        return bool(existing_path_mtimes)
     files = safe_iter_markdown(mem_dir, max_files=max_files, max_bytes=max_bytes)
-    if len(files) != len(existing_docs):
-        return True
-    latest_existing = max((mt for _, mt in existing_docs.values()), default=0.0)
+    disk_mtimes: dict[str, float] = {}
     for fpath in files:
         try:
-            if fpath.stat().st_mtime > latest_existing + 1e-3:
-                return True
+            disk_mtimes[str(fpath.resolve())] = fpath.stat().st_mtime
         except OSError:
             continue
+    if set(disk_mtimes.keys()) != set(existing_path_mtimes.keys()):
+        return True
+    for pstr, mtime in disk_mtimes.items():
+        if abs(mtime - existing_path_mtimes[pstr]) > 1e-3:
+            return True
     return False
 
 
@@ -162,14 +172,16 @@ def maybe_auto_sync(
         run_sync(cfg, scope=scope, warn=warn)
         return True
     try:
-        existing = get_existing_doc_hashes(conn, "memory")
+        existing_paths = get_existing_doc_paths(conn, "memory")
         trusted = list_registered_projects(conn, trusted_only=True)
         git_ctx = find_git_context(cwd)
         current_trusted = bool(git_ctx and is_project_trusted(conn, git_ctx[0]))
     finally:
         conn.close()
 
-    global_existing = {k: v for k, v in existing.items() if k.startswith("mem:global:")}
+    global_existing = {
+        _norm_path(p): mt for k, (p, mt) in existing_paths.items() if k.startswith("mem:global:")
+    }
     if _dir_needs_sync(cfg.memories_dir, global_existing, max_files=2000, max_bytes=262144):
         run_sync(cfg, scope="memory", warn=warn)
         return True
@@ -182,7 +194,9 @@ def maybe_auto_sync(
             run_sync(cfg, scope="memory", warn=warn)
             return True
         proj_prefix = f"mem:proj:{sha256_text(root)[:8]}:"
-        proj_existing = {k: v for k, v in existing.items() if k.startswith(proj_prefix)}
+        proj_existing = {
+            _norm_path(p): mt for k, (p, mt) in existing_paths.items() if k.startswith(proj_prefix)
+        }
         mem_dir = Path(root) / ".rotless" / "memories"
         if _dir_needs_sync(mem_dir, proj_existing, max_files=200, max_bytes=65536):
             run_sync(cfg, scope="memory", warn=warn)
@@ -191,7 +205,9 @@ def maybe_auto_sync(
     if current_trusted and git_ctx is not None:
         mem_dir = git_ctx[0] / ".rotless" / "memories"
         cur_prefix = f"mem:proj:{sha256_text(str(git_ctx[0].resolve()))[:8]}:"
-        cur_existing = {k: v for k, v in existing.items() if k.startswith(cur_prefix)}
+        cur_existing = {
+            _norm_path(p): mt for k, (p, mt) in existing_paths.items() if k.startswith(cur_prefix)
+        }
         if _dir_needs_sync(mem_dir, cur_existing, max_files=200, max_bytes=65536):
             run_sync(cfg, scope="memory", warn=warn)
             return True

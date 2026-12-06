@@ -89,8 +89,8 @@ Measured on `Darwin arm64 | Python 3.11.14 | SQLite 3.50.4` (`scale=1000` global
 
 | Metric | Value |
 | :--- | :--- |
-| In-process `warmup` latency (p50 / p95) | `8.30 ms` / `9.02 ms` |
-| End-to-end CLI wall-clock `warmup` (p50 / p95) | `52.55 ms` / `54.23 ms` |
+| In-process `warmup` latency (p50 / p95) | `6.89 ms` / `8.71 ms` |
+| End-to-end CLI wall-clock `warmup` (p50 / p95) | `57.03 ms` / `61.18 ms` |
 | Context size (Naive full dump vs `rotless warmup`) | `25,632 chars` -> `2,448 chars` (`-90.4%`) |
 | Stale/Superseded leakage @ Top-5 (Naive FTS5 vs `rotless`) | `40.0%` vs `0.0%` |
 | SQLite index size | `1,180.0 KB` |

@@ -26,6 +26,7 @@ from .text_utils import (
     derive_title,
     format_frontmatter,
     is_stale,
+    is_verification_stale,
     normalize_tags,
     parse_frontmatter,
     parse_iso_datetime,
@@ -90,10 +91,16 @@ def add_card(
 
     if local and git_ctx is not None:
         project_root, common_dir, repo_name = git_ctx
+        unsafe_ref = bool(
+            source_ref.strip()
+            and contains_local_abs_path(source_ref)
+            and not _is_inside_project(source_ref, project_root)
+        )
         if not allow_redacted and (
             contains_secret(raw_content)
+            or contains_secret(source_ref)
             or contains_local_abs_path(raw_content)
-            or contains_local_abs_path(source_ref)
+            or unsafe_ref
         ):
             raise ValueError(
                 "Refusing --local write: detected unredacted secret or workstation-specific path. "
@@ -528,21 +535,28 @@ def promote_card(
             ):
                 raise ValueError(f"Target project card already exists: {target_path}. Pass --force to overwrite.")
 
-            promoted_meta: dict[str, Any] = {
-                "id": new_card_id,
-                "title": clean_title,
-                "type": str(meta.get("type") or "learning"),
-                "tags": new_tags,
-                "status": "stable",
-                "created_at": str(meta.get("created_at") or now),
-                "updated_at": now,
-                "source_session": str(meta.get("source_session") or ""),
-                "source_ref": clean_ref,
-            }
+            promoted_meta: dict[str, Any] = {k: v for k, v in meta.items() if k != "superseded_by"}
+            promoted_meta.update(
+                {
+                    "id": new_card_id,
+                    "title": clean_title,
+                    "type": str(meta.get("type") or "learning"),
+                    "tags": new_tags,
+                    "status": "stable",
+                    "created_at": str(meta.get("created_at") or now),
+                    "updated_at": now,
+                    "source_session": str(meta.get("source_session") or ""),
+                    "source_ref": clean_ref,
+                }
+            )
             if str(meta.get("stale_after") or "").strip():
                 promoted_meta["stale_after"] = str(meta["stale_after"]).strip()
-            if str(meta.get("verified_at") or "").strip():
-                promoted_meta["verified_at"] = str(meta["verified_at"]).strip()
+            orig_verified = str(meta.get("verified_at") or "").strip()
+            if orig_verified:
+                if not is_verification_stale(orig_verified, meta.get("updated_at") or old_row["updated_at"]):
+                    promoted_meta["verified_at"] = now
+                else:
+                    promoted_meta["verified_at"] = orig_verified
             promoted_text = format_frontmatter(promoted_meta) + clean_body + "\n"
 
             old_diff = ""
@@ -579,36 +593,43 @@ def promote_card(
             if sha256_bytes(old_path.read_bytes()) != expected_sha:
                 raise CASConflictError(f"CAS conflict on {old_path} before promote.")
 
+            created_new_target = not target_path.exists()
             atomic_write_text(target_path, promoted_text, allowed_root=project_root, mode=0o644)
-            repo_key = sha256_text(str(common_dir.resolve()))[:8]
-            trust_project(conn, project_root, repo_key, repo_name)
-            new_doc = load_memory_file(
-                target_path,
-                cfg,
-                origin="project",
-                project_root=str(project_root.resolve()),
-                repo_key=repo_key,
-            )
-            if new_doc is not None:
-                upsert_document(conn, new_doc)
-
-            if keep_global:
-                atomic_write_text(
-                    old_path,
-                    updated_old_text,
-                    expected_sha256=expected_sha,
-                    allowed_root=cfg.memories_dir,
+            try:
+                repo_key = sha256_text(str(common_dir.resolve()))[:8]
+                trust_project(conn, project_root, repo_key, repo_name)
+                new_doc = load_memory_file(
+                    target_path,
+                    cfg,
+                    origin="project",
+                    project_root=str(project_root.resolve()),
+                    repo_key=repo_key,
                 )
-                old_doc = load_memory_file(old_path, cfg, origin="global")
-                if old_doc is not None:
-                    upsert_document(conn, old_doc)
-            else:
-                if sha256_bytes(old_path.read_bytes()) != expected_sha:
-                    raise CASConflictError(f"CAS conflict on {old_path} during cleanup.")
-                old_path.unlink()
-                delete_document(conn, str(old_row["doc_id"]))
+                if new_doc is not None:
+                    upsert_document(conn, new_doc)
 
-            conn.commit()
+                if keep_global:
+                    atomic_write_text(
+                        old_path,
+                        updated_old_text,
+                        expected_sha256=expected_sha,
+                        allowed_root=cfg.memories_dir,
+                    )
+                    old_doc = load_memory_file(old_path, cfg, origin="global")
+                    if old_doc is not None:
+                        upsert_document(conn, old_doc)
+                    conn.commit()
+                else:
+                    if sha256_bytes(old_path.read_bytes()) != expected_sha:
+                        raise CASConflictError(f"CAS conflict on {old_path} during cleanup.")
+                    delete_document(conn, str(old_row["doc_id"]))
+                    conn.commit()
+                    old_path.unlink()
+            except Exception:
+                conn.rollback()
+                if created_new_target:
+                    target_path.unlink(missing_ok=True)
+                raise
             return {
                 "applied": True,
                 "mode": mode,

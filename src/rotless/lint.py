@@ -130,12 +130,13 @@ def run_lint(
         stale_after = str(row["stale_after"] or "").strip()
         verified_at = str(row["verified_at"] or "").strip()
 
-        if is_stale(stale_after, now=ref_now):
-            stale_notes.append({"doc_id": doc_id, "title": title, "stale_after": stale_after})
-        if is_verification_stale(verified_at, row["updated_at"]):
-            stale_verifications.append(
-                {"doc_id": doc_id, "title": title, "verified_at": verified_at, "updated_at": row["updated_at"]}
-            )
+        if status not in DEMOTED_STATUSES:
+            if is_stale(stale_after, now=ref_now):
+                stale_notes.append({"doc_id": doc_id, "title": title, "stale_after": stale_after})
+            if is_verification_stale(verified_at, row["updated_at"]):
+                stale_verifications.append(
+                    {"doc_id": doc_id, "title": title, "verified_at": verified_at, "updated_at": row["updated_at"]}
+                )
         if sup_by:
             if sup_by not in all_ids:
                 broken_supersedes.append({"doc_id": doc_id, "title": title, "superseded_by": sup_by})

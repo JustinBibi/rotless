@@ -99,3 +99,31 @@ def test_review_local_save_fail_closed_and_edit_routing(
     local_files = list((fake_git_repo / ".rotless" / "memories").glob("*.md"))
     assert len(local_files) == 1
     assert "Never commit credentials" in local_files[0].read_text(encoding="utf-8")
+
+
+def test_review_local_save_strips_external_source_ref(
+    cfg: RotlessConfig,
+    fake_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clean_body_ext_ref = ReviewCandidate(
+        candidate_hash="cand-ext-ref-01",
+        kind="learning",
+        title="Clean lesson with external cwd",
+        body="Use parameterized SQL queries everywhere.",
+        tags=["sqlite"],
+        source_session="codex:s1",
+        source_ref="/Users/alice/other-workspace",
+        signal_summary="error cluster",
+    )
+    monkeypatch.setattr(
+        "rotless.review._collect_pending",
+        lambda *_args, **_kwargs: (1, [clean_body_ext_ref]),
+    )
+    answers = iter(["l"])
+    assert run_review(cfg, no_sync=True, cwd=fake_git_repo, prompt_fn=lambda _: next(answers)) == 0
+    local_files = list((fake_git_repo / ".rotless" / "memories").glob("*.md"))
+    assert len(local_files) == 1
+    text = local_files[0].read_text(encoding="utf-8")
+    assert "/Users/alice" not in text
+    assert 'source_ref: ""' in text

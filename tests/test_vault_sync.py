@@ -203,3 +203,97 @@ def test_cli_v02_subcommands_end_to_end(
     assert main(["--home", str(cfg.data_dir), "lint", "--fix", "--apply", "--json"]) == 0
     lr = json.loads(capsys.readouterr().out)
     assert lr["report"]["is_healthy"]
+
+
+def test_add_local_allows_in_repo_workstation_ref_and_blocks_external(
+    cfg: RotlessConfig,
+    tmp_path: Path,
+) -> None:
+    # Build a repo under a /Users/...-like path prefix using monkeypatch or real repo root check:
+    # Even on tmp_path, a /Users/... symlink or fake prefix is tested via _is_inside_project / realpath:
+    users_like_repo = tmp_path / "Users" / "dev" / "repo"
+    (users_like_repo / ".git").mkdir(parents=True)
+    in_repo_file = users_like_repo / "src" / "app.py"
+    in_repo_file.parent.mkdir(parents=True)
+    in_repo_file.write_text("print('ok')\n", encoding="utf-8")
+
+    # Simulate /Users/... source_ref inside repo by testing _relativize_ref and add_card inside repo.
+    res = add_card(
+        cfg,
+        "Always close handles.",
+        tags="python",
+        local=True,
+        cwd=users_like_repo,
+        source_ref=str(in_repo_file),
+    )
+    assert "source_ref: \"src/app.py\"" in Path(res["path"]).read_text(encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Refusing --local write"):
+        add_card(
+            cfg,
+            "Clean body.",
+            tags="python",
+            local=True,
+            cwd=users_like_repo,
+            source_ref="/Users/alice/other-repo/secret.py",
+        )
+
+
+def test_promote_preserves_custom_fm_refreshes_verified_and_rolls_back_on_error(
+    cfg: RotlessConfig,
+    fake_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rotless.lint import run_lint
+
+    card = add_card(cfg, "Verified custom rule.", tags="ci", verified=True)
+    gpath = Path(card["path"])
+    raw = gpath.read_text(encoding="utf-8")
+    gpath.write_text(raw.replace('status: "stable"', 'status: "stable"\ncustom_ext: "keep-me"'), encoding="utf-8")
+    run_sync(cfg, scope="memory")
+
+    # Simulate CAS conflict right before deleting old global file; target_path must be rolled back!
+    import rotless.vault as vault_mod
+
+    orig_delete = vault_mod.delete_document
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("simulated mid-promote DB failure")
+
+    monkeypatch.setattr(vault_mod, "delete_document", _boom)
+    with pytest.raises(RuntimeError, match="simulated mid-promote"):
+        promote_card(cfg, card["card_id"], cwd=fake_git_repo, apply=True)
+    monkeypatch.setattr(vault_mod, "delete_document", orig_delete)
+    assert list((fake_git_repo / ".rotless" / "memories").glob("*.md")) == []
+
+    promoted = promote_card(cfg, card["card_id"], cwd=fake_git_repo, apply=True)
+    target_text = Path(promoted["target_path"]).read_text(encoding="utf-8")
+    assert 'custom_ext: "keep-me"' in target_text
+    assert run_lint(cfg)["is_healthy"]
+
+
+def test_maybe_auto_sync_detects_branch_swap_with_same_count_and_older_mtime(
+    cfg: RotlessConfig,
+    fake_git_repo: Path,
+) -> None:
+    import os
+
+    added = add_card(cfg, "xylophone rule.", tags="ci", local=True, cwd=fake_git_repo, title="xylophone")
+    old_file = Path(added["path"])
+    old_mtime = old_file.stat().st_mtime
+
+    # Replace with a different filename having an OLDER mtime (same file count = 1).
+    swapped = old_file.with_name("2025-01-01_quicksilver_11112222.md")
+    swapped.write_text(
+        '---\nid: "11112222-3333-4444-5555-666677778888"\ntitle: "quicksilver"\ntags: ["ci"]\nstatus: "stable"\n---\n\nquicksilver rule.\n',
+        encoding="utf-8",
+    )
+    os.utime(swapped, (old_mtime - 100.0, old_mtime - 100.0))
+    old_file.unlink()
+
+    assert maybe_auto_sync(cfg, scope="memory", cwd=fake_git_repo) is True
+    conn = connect_ro(cfg.db_path)
+    assert conn is not None
+    assert search_fts(conn, "quicksilver", scope="memory")
+    assert search_fts(conn, "xylophone", scope="memory") == []
+    conn.close()

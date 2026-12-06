@@ -306,6 +306,7 @@ def _cmd_untrust(args: argparse.Namespace) -> int:
 def _cmd_lint(args: argparse.Namespace) -> int:
     import json
 
+    from .fs_atomic import CASConflictError
     from .lint import fix_lint_issues, run_lint
     from .sync import maybe_auto_sync
 
@@ -320,7 +321,7 @@ def _cmd_lint(args: argparse.Namespace) -> int:
     if args.fix:
         try:
             res = fix_lint_issues(cfg, local_only=args.local, apply=args.apply)
-        except (ValueError, OSError) as exc:
+        except (ValueError, OSError, CASConflictError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
         if args.json:
@@ -377,6 +378,7 @@ def _cmd_lint(args: argparse.Namespace) -> int:
 def _cmd_verify(args: argparse.Namespace) -> int:
     import json
 
+    from .fs_atomic import CASConflictError
     from .vault import verify_card
 
     cfg = load_config(args.home)
@@ -388,7 +390,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             extend_days=args.extend,
             clear_stale=args.clear_stale,
         )
-    except (LookupError, ValueError, OSError) as exc:
+    except (LookupError, ValueError, OSError, CASConflictError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1 if isinstance(exc, LookupError) else 2
 

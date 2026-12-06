@@ -22,6 +22,15 @@ def get_existing_doc_hashes(conn: sqlite3.Connection, scope: str) -> dict[str, t
     return {str(r["doc_id"]): (str(r["content_hash"]), float(r["mtime"])) for r in rows}
 
 
+def get_existing_doc_paths(conn: sqlite3.Connection, scope: str) -> dict[str, tuple[str, float]]:
+    """Return map of doc_id -> (path, mtime) for a given scope."""
+    rows = conn.execute(
+        "SELECT doc_id, path, mtime FROM documents WHERE scope = ?",
+        (scope,),
+    ).fetchall()
+    return {str(r["doc_id"]): (str(r["path"]), float(r["mtime"])) for r in rows}
+
+
 def delete_document(conn: sqlite3.Connection, doc_id: str) -> None:
     """Delete a document; FK cascade + trigger remove chunks and FTS5 rows."""
     conn.execute("DELETE FROM documents WHERE doc_id = ?", (doc_id,))
