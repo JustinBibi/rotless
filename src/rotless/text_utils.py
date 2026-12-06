@@ -318,6 +318,25 @@ def tokenize_for_fts(text: str) -> str:
     return " ".join(tokens)
 
 
+def _quote_fts_token(tok: str) -> str:
+    return '"' + tok.replace('"', '""') + '"'
+
+
+def _ascii_word_tokens(raw_word: str) -> list[str]:
+    low = raw_word.lower()
+    out = [low]
+    seen = {low}
+    for seg in raw_word.split("_"):
+        if not seg:
+            continue
+        for part in _split_camel_and_acronym(seg):
+            p_low = part.lower()
+            if p_low and p_low not in seen:
+                seen.add(p_low)
+                out.append(p_low)
+    return out
+
+
 def build_fts_query(raw_query: str, max_tokens: int = 24) -> str:
     """Safely quote tokenized query terms to prevent FTS5 syntax injection or DoS."""
     tokens: list[str] = []
@@ -325,11 +344,69 @@ def build_fts_query(raw_query: str, max_tokens: int = 24) -> str:
     for tok in tokenize_for_fts((raw_query or "")[:512]).split():
         if tok and tok not in seen:
             seen.add(tok)
-            escaped = tok.replace('"', '""')
-            tokens.append(f'"{escaped}"')
+            tokens.append(_quote_fts_token(tok))
             if len(tokens) >= max_tokens:
                 break
     return " OR ".join(tokens)
+
+
+def build_fts_queries(raw_query: str, max_tokens: int = 24) -> tuple[str, str]:
+    """Return (and_query, or_query) for two-stage precision-first FTS5 retrieval."""
+    and_groups: list[str] = []
+    or_tokens: list[str] = []
+    or_seen: set[str] = set()
+
+    def take_budget(cands: list[str]) -> list[str]:
+        accepted: list[str] = []
+        for tok in cands:
+            if tok in or_seen:
+                accepted.append(tok)
+            elif len(or_tokens) < max_tokens:
+                or_seen.add(tok)
+                or_tokens.append(tok)
+                accepted.append(tok)
+        return accepted
+
+    for raw_term in (raw_query or "")[:512].split():
+        for raw_word in _ASCII_WORD_RE.findall(raw_term):
+            toks = take_budget(_ascii_word_tokens(raw_word))
+            if len(toks) > 1:
+                and_groups.append("(" + " OR ".join(_quote_fts_token(t) for t in toks) + ")")
+            elif len(toks) == 1:
+                and_groups.append(_quote_fts_token(toks[0]))
+        for run in _CJK_RUN_RE.findall(raw_term):
+            raw_cjk = [run] if len(run) == 1 else list(dict.fromkeys(run[i : i + 2] for i in range(len(run) - 1)))
+            toks = take_budget(raw_cjk)
+            if len(toks) > 1:
+                and_groups.append("(" + " AND ".join(_quote_fts_token(t) for t in toks) + ")")
+            elif len(toks) == 1:
+                and_groups.append(_quote_fts_token(toks[0]))
+
+    if not or_tokens:
+        return "", ""
+    or_query = " OR ".join(_quote_fts_token(t) for t in or_tokens)
+    if len(and_groups) == 1 and " AND " not in and_groups[0]:
+        return or_query, or_query
+    return " AND ".join(and_groups), or_query
+
+
+def stitch_overlapping_chunks(chunks: list[str], max_overlap: int = 240) -> str:
+    """Merge ordered chunks while stripping suffix/prefix overlap from chunk_text."""
+    non_empty = [c for c in chunks if c]
+    if not non_empty:
+        return ""
+    acc = non_empty[0]
+    for piece in non_empty[1:]:
+        upper = min(len(acc), len(piece), max_overlap)
+        joined = False
+        for k in range(upper, 15, -1):
+            if acc.endswith(piece[:k]):
+                acc += piece[k:]
+                joined = True
+                break
+        if not joined:
+            acc = f"{acc}\n\n{piece}"
+    return acc
 
 
 def chunk_text(text: str, max_chars: int = 750, overlap_chars: int = 120) -> list[str]:

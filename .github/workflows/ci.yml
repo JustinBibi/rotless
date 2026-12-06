@@ -41,6 +41,24 @@ jobs:
             ruff check src tests benchmarks
           '
 
+      - name: Verify wheel build and isolated install
+        run: |
+          uv build --wheel
+          WHEEL_PATH=$(ls dist/*.whl | head -n 1)
+          TMP_DIR=$(mktemp -d)
+          trap 'rm -rf "$TMP_DIR" dist' EXIT
+          uv venv "$TMP_DIR/venv"
+          uv pip install --python "$TMP_DIR/venv/bin/python" "$WHEEL_PATH"
+          (
+            cd "$TMP_DIR"
+            export ROTLESS_HOME="$TMP_DIR/rotless_home"
+            "$TMP_DIR/venv/bin/rotless" --version
+            "$TMP_DIR/venv/bin/rotless" init --dry-run --json
+            "$TMP_DIR/venv/bin/rotless" add "CI wheel smoke card" --tags "global,smoke" --verified --json
+            "$TMP_DIR/venv/bin/rotless" search "smoke" --scope memory --json
+            "$TMP_DIR/venv/bin/rotless" lint --json
+          )
+
   secret-scan:
     runs-on: ubuntu-latest
     steps:

@@ -115,6 +115,8 @@ def _save_candidate(
     *,
     local: bool,
     cwd: Path | None,
+    allow_redacted: bool,
+    force: bool,
     title: str | None = None,
     tags: list[str] | None = None,
     body: str | None = None,
@@ -130,9 +132,24 @@ def _save_candidate(
         verified=True,
         source_session=cand.source_session,
         source_ref=cand.source_ref,
-        force=True,
-        allow_redacted=True,
+        force=force,
+        allow_redacted=allow_redacted,
     )
+
+
+def _print_save_error(exc: Exception, *, use_local: bool) -> None:
+    if isinstance(exc, DuplicateCardError):
+        print(f"Save blocked ({exc.report['create_safety']} duplicate):", file=sys.stderr)
+        for match in exc.report.get("matches", [])[:3]:
+            print(f"  - {match['doc_id']} | {match['title']} ({match['reason']})", file=sys.stderr)
+        print("Tip: press [s]upersede, [e]dit, or [i]gnore.", file=sys.stderr)
+        return
+    print(f"Save blocked: {exc}", file=sys.stderr)
+    if use_local:
+        print(
+            "Tip: press [e]dit to sanitize before local save, or [a]pprove to store in your private global vault.",
+            file=sys.stderr,
+        )
 
 
 def run_review(
@@ -191,12 +208,19 @@ def run_review(
             if choice in ("a", "approve", "l", "local-save"):
                 use_local = choice in ("l", "local-save")
                 try:
-                    res = _save_candidate(cfg, cand, local=use_local, cwd=cwd)
+                    res = _save_candidate(
+                        cfg,
+                        cand,
+                        local=use_local,
+                        cwd=cwd,
+                        allow_redacted=not use_local,
+                        force=False,
+                    )
                     _record_decision(cfg, cand.candidate_hash, cand.kind, "approved", target_doc_id=res["id"])
                     print(f"Saved: {res['id']} -> {res['path']}")
                     break
                 except (ValueError, DuplicateCardError) as exc:
-                    print(f"Save blocked: {exc}", file=sys.stderr)
+                    _print_save_error(exc, use_local=use_local)
                     continue
             if choice in ("e", "edit"):
                 edited = _edit_in_editor(cand)
@@ -204,10 +228,32 @@ def run_review(
                     print("Edit cancelled or empty.")
                     continue
                 e_title, e_tags, e_body = edited
-                res = _save_candidate(cfg, cand, local=False, cwd=cwd, title=e_title, tags=e_tags, body=e_body)
-                _record_decision(cfg, cand.candidate_hash, cand.kind, "approved", target_doc_id=res["id"])
-                print(f"Saved edited card: {res['id']} -> {res['path']}")
-                break
+                try:
+                    dest = ask("Save edited card to [g]lobal / [l]ocal / [c]ancel [g] > ").strip().lower()
+                except EOFError:
+                    return 0
+                if dest in ("c", "cancel"):
+                    print("Edit cancelled.")
+                    continue
+                use_local = dest in ("l", "local")
+                try:
+                    res = _save_candidate(
+                        cfg,
+                        cand,
+                        local=use_local,
+                        cwd=cwd,
+                        allow_redacted=not use_local,
+                        force=not use_local,
+                        title=e_title,
+                        tags=e_tags,
+                        body=e_body,
+                    )
+                    _record_decision(cfg, cand.candidate_hash, cand.kind, "approved", target_doc_id=res["id"])
+                    print(f"Saved edited card: {res['id']} -> {res['path']}")
+                    break
+                except (ValueError, DuplicateCardError) as exc:
+                    _print_save_error(exc, use_local=use_local)
+                    continue
             if choice in ("s", "supersede"):
                 old_id = ask("Old card id/prefix to supersede: ").strip()
                 if not old_id:

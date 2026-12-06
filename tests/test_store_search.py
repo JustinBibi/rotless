@@ -144,3 +144,50 @@ def test_pure_python_git_worktree_resolution(tmp_path: Path) -> None:
     assert ctx_main[1] == ctx_wt[1]
     assert ctx_wt[0] == wt_dir.resolve()
     assert ctx_wt[2] == "alpha-app"
+
+
+def test_search_fts_collapses_docs_and_ranks_and_before_or(tmp_path: Path) -> None:
+    db_path = tmp_path / "index.sqlite"
+    conn = connect_rw(db_path)
+
+    multi_chunk_doc = DocSpec(
+        doc_id="mem:global:multi1",
+        card_id="multi1",
+        scope="memory",
+        origin="global",
+        project_root="",
+        repo_key="",
+        source="learning",
+        title="SQLite Concurrency Guide",
+        path="/work/vault/multi1.md",
+        tags=["sqlite"],
+        source_session="",
+        source_ref="",
+        mtime=100.0,
+        content_hash=sha256_text("multi1"),
+        updated_at="2026-12-06T00:00:00Z",
+        chunks=[
+            ChunkSpec(0, None, None, "2026-12-06T00:00:00Z", "sqlite busy timeout lock handling", sha256_text("c0")),
+            ChunkSpec(1, None, None, "2026-12-06T00:00:00Z", "sqlite query_only pragma lock details", sha256_text("c1")),
+        ],
+    )
+    partial_doc = _make_doc(
+        "mem:global:part1",
+        "part1",
+        "SQLite Basics",
+        "sqlite sqlite sqlite sqlite without the second keyword",
+    )
+    for d in (multi_chunk_doc, partial_doc):
+        upsert_document(conn, d)
+    conn.commit()
+
+    # Default collapse_docs=True collapses multi1 to 1 hit and ranks AND match above OR-only partial hit.
+    collapsed = search_fts(conn, "sqlite timeout", scope="memory", limit=5)
+    assert [h["doc_id"] for h in collapsed] == ["mem:global:multi1", "mem:global:part1"]
+    assert collapsed[0]["matched_chunks"] == 1
+
+    # collapse_docs=False expands matching chunks for a single-term query.
+    expanded = search_fts(conn, "sqlite", scope="memory", limit=10, collapse_docs=False)
+    multi_hits = [h for h in expanded if h["doc_id"] == "mem:global:multi1"]
+    assert len(multi_hits) == 2
+    conn.close()

@@ -1,0 +1,88 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          python-version: "3.11"
+
+      - name: Verify version consistency and zero dependencies
+        run: |
+          uv run python -c '
+          import os, re, tomllib
+          data = tomllib.load(open("pyproject.toml", "rb"))
+          assert data["project"]["dependencies"] == [], data["project"]["dependencies"]
+          pkg_ver = data["project"]["version"]
+          init_text = open("src/rotless/__init__.py", encoding="utf-8").read()
+          m = re.search(r"__version__\s*=\s*\"([^\"]+)\"", init_text)
+          assert m and m.group(1) == pkg_ver, (m.group(1) if m else None, pkg_ver)
+          ref = os.environ.get("GITHUB_REF", "")
+          if ref.startswith("refs/tags/v"):
+              tag_ver = ref.removeprefix("refs/tags/v")
+              assert tag_ver == pkg_ver, f"Tag {tag_ver} != pyproject {pkg_ver}"
+          '
+
+      - name: Run tests and ruff
+        run: |
+          uv run --with pytest --with ruff --no-project bash -c '
+            PYTHONPATH=src pytest -v &&
+            ruff check src tests benchmarks
+          '
+
+      - name: Build and smoke-test wheel in isolated venv
+        run: |
+          uv build
+          WHEEL_PATH=$(ls dist/*.whl | head -n 1)
+          TMP_DIR=$(mktemp -d)
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          uv venv "$TMP_DIR/venv"
+          uv pip install --python "$TMP_DIR/venv/bin/python" "$WHEEL_PATH"
+          (
+            cd "$TMP_DIR"
+            export ROTLESS_HOME="$TMP_DIR/rotless_home"
+            "$TMP_DIR/venv/bin/rotless" --version
+            "$TMP_DIR/venv/bin/rotless" init --dry-run --json
+            "$TMP_DIR/venv/bin/rotless" add "Smoke check card" --tags "global,smoke" --verified --json
+            "$TMP_DIR/venv/bin/rotless" search "Smoke" --scope memory --json
+            "$TMP_DIR/venv/bin/rotless" lint --json
+          )
+
+  publish-pypi:
+    needs: verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/rotless
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          python-version: "3.11"
+
+      - name: Build distributions
+        run: uv build
+
+      - name: Publish to PyPI via Trusted Publishing
+        run: uv publish --trusted-publishing always

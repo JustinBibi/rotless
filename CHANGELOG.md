@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.0 (2026-12-06)
+
+- **Warmup Body Fidelity & Speed**: Replaced unordered SQLite `GROUP_CONCAT` in `warmup` with metadata-first selection and confined Markdown disk reads (plus ordered overlap-stitching fallback), eliminating chunk overlap duplication and accelerating `warmup` at scale.
+- **Auto-Sync Deletion Detection**: Fixed `maybe_auto_sync` to detect added, edited, and deleted files per trusted project overlay rather than comparing against global max mtime.
+- **Search Precision & Folding**: Updated `rotless search` to collapse multi-chunk hits to the best chunk per document by default (`--all-chunks` to expand) and rank multi-term `AND` intersections ahead of `OR` fallback matches.
+- **Review Fail-Closed Hardening**: Restored fail-closed secret/workstation-path checks and duplicate detection on `rotless review` `[l]ocal-save`, and added `[g]lobal` / `[l]ocal` / `[c]ancel` routing after `[e]dit`.
+- **Anti-Rot Lifecycle CLI**: Added `rotless verify <id>` (with expired `stale_after` guard), `rotless promote <id>` (dry-run by default, fail-closed, Move or `--keep-global`), and `rotless lint --fix [--apply]` for deterministic permission, invisible Unicode, and valid `status_mismatch` repairs.
+- **Agent Onboarding & Packaging**: Added root [`llms.txt`](llms.txt) agent quickstart guide, wheel build smoke tests in CI, and PyPI Trusted Publishing release workflow.
+
 ## 0.1.0 (2026-12-06)
 
 - Initial public release of `rotless`: zero-dependency, offline-first, anti-rot local memory and cross-agent handoff CLI.

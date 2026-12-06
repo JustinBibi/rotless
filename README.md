@@ -40,6 +40,14 @@ rotless review
 rotless warmup --explain
 ```
 
+### Let Your Coding Agent Set Up & Operate `rotless`
+
+Point any AI coding agent (Claude Code, Codex, Cursor, Antigravity, etc.) directly at [`llms.txt`](llms.txt):
+
+```text
+Read https://raw.githubusercontent.com/JustinBibi/rotless/main/llms.txt (or ./llms.txt) and set up rotless for this machine/repo.
+```
+
 ---
 
 ## What a Memory Card Looks Like
@@ -103,13 +111,15 @@ See [benchmarks/README.md](benchmarks/README.md) for metric definitions and hone
 - `rotless init [--dry-run] [--uninstall] [-y]` — Initialize local config, install Tier 1 agent hooks/skills, and run Day-0 session discovery.
 - `rotless review [--days 14] [--json]` — 30-second Top-5 memory inbox (`[a]pprove`, `[l]ocal-save`, `[s]upersede`, `[e]dit`, `[i]gnore`, `[n]ext`, `[q]uit`).
 - `rotless add "<content>" --tags ... [--local] [--verified]` (alias `create`) — Create a card with duplicate detection and instant SQLite indexing.
-- `rotless search "<query>" [--scope memory|session|all] [--tags ...]` — Local FTS5 BM25 + CJK search with anti-rot demotion.
+- `rotless search "<query>" [--scope memory|session|all] [--tags ...] [--all-chunks]` — Local FTS5 BM25 + CJK search (AND-first with OR fallback, collapsed per doc by default) and anti-rot demotion.
 - `rotless handoff {list|search|show}` — Read-only cross-agent session browser and hybrid summary renderer.
 - `rotless status` (alias `stats`) — Single-screen overview of memories, sessions, trusted repos, lint health, and agents.
 
 ### Hygiene & Trust
-- `rotless lint [--local] [--json]` — Audit stale cards, broken `superseded_by` links, invisible Unicode, and file permissions (exits `1` when unhealthy for CI).
+- `rotless lint [--local] [--fix] [--apply] [--json]` — Audit stale cards, broken `superseded_by` links, invisible Unicode, and file permissions (exits `1` when unhealthy); `--fix` previews deterministic repairs (`--apply` to write).
+- `rotless verify <id> [--stale-after DATE | --extend DAYS | --clear-stale]` — Refresh `verified_at` via CAS while guarding against silently clearing expired `stale_after` dates.
 - `rotless supersede <old_id> ["new text" | --by <new_id>] [--apply]` — Atomically mark an older card superseded using SHA-256 CAS.
+- `rotless promote <id> [--keep-global] [--apply]` — Safely graduate a personal global card into `<repo>/.rotless/memories/` (fail-closed, dry-run by default).
 - `rotless trust [path] | --list` / `rotless untrust [path]` — Manage explicit trust for repository `.rotless/memories/` overlays.
 - `rotless show <id>` (`get`) / `rotless ls` (`list`) / `rotless rm <id>` (`delete`) — Inspect, list, or delete cards.
 
@@ -121,6 +131,7 @@ See [benchmarks/README.md](benchmarks/README.md) for metric definitions and hone
 
 ## Documentation
 
+- [Agent Onboarding Guide (`llms.txt`)](llms.txt)
 - [Architecture & Anti-Rot Design](docs/architecture.md)
 - [Coding Agent Integrations](docs/agents.md)
 - [Security Policy](SECURITY.md)

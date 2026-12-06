@@ -4,21 +4,31 @@ from __future__ import annotations
 
 import difflib
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from .config import RotlessConfig, ensure_private_dir
-from .fs_atomic import atomic_write_text, file_lock, find_git_context, sha256_bytes, sha256_text
+from .fs_atomic import CASConflictError, atomic_write_text, file_lock, find_git_context, sha256_bytes, sha256_text
 from .sources import load_memory_file
-from .store import connect_rw, delete_document, find_similar_memories, resolve_document, trust_project, upsert_document
+from .store import (
+    DEMOTED_STATUSES,
+    connect_rw,
+    delete_document,
+    find_similar_memories,
+    resolve_document,
+    trust_project,
+    upsert_document,
+)
 from .text_utils import (
     contains_local_abs_path,
     contains_secret,
     derive_title,
     format_frontmatter,
+    is_stale,
     normalize_tags,
     parse_frontmatter,
+    parse_iso_datetime,
     redact_secrets,
     slugify,
     strip_invisible_unicode,
@@ -325,3 +335,288 @@ def delete_card(cfg: RotlessConfig, id_or_prefix: str) -> dict[str, Any]:
         return {"deleted": str(row["doc_id"]), "path": str(fpath)}
     finally:
         conn.close()
+
+
+def _is_inside_project(raw_ref: str, project_root: Path) -> bool:
+    try:
+        ref_path = Path(raw_ref).expanduser()
+        return ref_path.is_absolute() and ref_path.resolve().is_relative_to(project_root.resolve())
+    except (OSError, ValueError):
+        return False
+
+
+def verify_card(
+    cfg: RotlessConfig,
+    id_or_prefix: str,
+    *,
+    stale_after: str = "",
+    extend_days: int | None = None,
+    clear_stale: bool = False,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Refresh verified_at/updated_at via CAS while guarding expired stale_after."""
+    clean_stale = stale_after.strip()
+    opt_count = sum(bool(x) for x in (clean_stale, extend_days is not None, clear_stale))
+    if opt_count > 1:
+        raise ValueError("Specify at most one of --stale-after, --extend, or --clear-stale.")
+
+    ref_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    now_iso = ref_now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    if clean_stale:
+        parsed_stale = parse_iso_datetime(clean_stale)
+        if parsed_stale is None:
+            raise ValueError(f"Invalid --stale-after date/timestamp: {clean_stale}")
+        if parsed_stale <= ref_now:
+            raise ValueError("--stale-after must be in the future.")
+    if extend_days is not None and extend_days < 1:
+        raise ValueError("--extend must be >= 1 day.")
+
+    with file_lock(cfg.sync_lock_path):
+        conn = connect_rw(cfg.db_path)
+        try:
+            row = resolve_document(conn, id_or_prefix)
+            if row is None:
+                raise LookupError(f"Card not found: {id_or_prefix}")
+            if str(row["scope"]) != "memory":
+                raise ValueError(f"Refusing to verify non-memory document: {row['doc_id']}")
+            fpath = Path(str(row["path"]))
+            if fpath.is_symlink() or not fpath.is_file():
+                raise ValueError(f"Unsafe or missing card file: {fpath}")
+
+            raw_bytes = fpath.read_bytes()
+            expected_sha = sha256_bytes(raw_bytes)
+            meta, body = parse_frontmatter(raw_bytes.decode("utf-8"))
+            status = str(meta.get("status") or row["status"] or "stable").strip().lower()
+            if status in DEMOTED_STATUSES:
+                raise ValueError(f"Refusing to verify {status} card: {row['doc_id']}")
+
+            cur_stale = str(meta.get("stale_after") or "").strip()
+            if clean_stale:
+                meta["stale_after"] = clean_stale
+            elif extend_days is not None:
+                meta["stale_after"] = (ref_now + timedelta(days=extend_days)).strftime("%Y-%m-%d")
+            elif clear_stale:
+                meta.pop("stale_after", None)
+            elif cur_stale and is_stale(cur_stale, now=ref_now):
+                raise ValueError(
+                    f"Card {row['doc_id']} has expired stale_after '{cur_stale}'. "
+                    "Pass --extend <days>, --stale-after <YYYY-MM-DD>, or --clear-stale explicitly."
+                )
+
+            meta["verified_at"] = now_iso
+            meta["updated_at"] = now_iso
+            new_text = format_frontmatter(meta) + body
+            atomic_write_text(
+                fpath,
+                new_text,
+                expected_sha256=expected_sha,
+                allowed_root=_allowed_root_for_row(cfg, row),
+            )
+            doc = load_memory_file(
+                fpath,
+                cfg,
+                origin=str(row["origin"]),
+                project_root=str(row["project_root"]),
+                repo_key=str(row["repo_key"]),
+            )
+            if doc is not None:
+                upsert_document(conn, doc)
+            conn.commit()
+            return {
+                "doc_id": str(row["doc_id"]),
+                "card_id": str(row["card_id"]),
+                "path": str(fpath),
+                "verified_at": now_iso,
+                "stale_after": str(meta.get("stale_after") or ""),
+            }
+        finally:
+            conn.close()
+
+
+def _validate_promote_source(
+    cfg: RotlessConfig,
+    conn: Any,
+    id_or_prefix: str,
+    project_root: Path,
+    allow_redacted: bool,
+) -> tuple[Any, Path, bytes, dict[str, Any], str]:
+    old_row = resolve_document(conn, id_or_prefix)
+    if old_row is None:
+        raise LookupError(f"Card not found: {id_or_prefix}")
+    if str(old_row["scope"]) != "memory":
+        raise ValueError(f"Refusing to promote non-memory document: {old_row['doc_id']}")
+    if str(old_row["origin"]) != "global":
+        raise ValueError(f"Card {old_row['doc_id']} is already project-local.")
+
+    old_path = Path(str(old_row["path"]))
+    if old_path.is_symlink() or not old_path.is_file():
+        raise ValueError(f"Unsafe or missing card file: {old_path}")
+    if not cfg.memories_dir.exists() or cfg.memories_dir.is_symlink():
+        raise OSError(f"Unsafe global memories directory: {cfg.memories_dir}")
+    if not old_path.resolve(strict=True).is_relative_to(cfg.memories_dir.resolve(strict=True)):
+        raise OSError(f"Refusing to promote file outside global vault: {old_path}")
+
+    raw_bytes = old_path.read_bytes()
+    meta, body = parse_frontmatter(raw_bytes.decode("utf-8"))
+    status = str(meta.get("status") or old_row["status"] or "stable").strip().lower()
+    if status in DEMOTED_STATUSES:
+        raise ValueError(f"Refusing to promote {status} card: {old_row['doc_id']}")
+
+    raw_title = str(meta.get("title") or derive_title(body))
+    raw_ref = str(meta.get("source_ref") or "").strip()
+    unsafe_ref = bool(raw_ref and contains_local_abs_path(raw_ref) and not _is_inside_project(raw_ref, project_root))
+    if not allow_redacted and (
+        contains_secret(body)
+        or contains_secret(raw_title)
+        or contains_local_abs_path(body)
+        or contains_local_abs_path(raw_title)
+        or unsafe_ref
+    ):
+        raise ValueError(
+            "Refusing promote: detected unredacted secret or workstation-specific path. "
+            "Sanitize the card or pass --allow-redacted."
+        )
+    return old_row, old_path, raw_bytes, meta, body
+
+
+def promote_card(
+    cfg: RotlessConfig,
+    id_or_prefix: str,
+    *,
+    cwd: Path | None = None,
+    keep_global: bool = False,
+    allow_redacted: bool = False,
+    force: bool = False,
+    apply: bool = False,
+) -> dict[str, Any]:
+    """Graduate a global memory card into <repo>/.rotless/memories/ (dry-run by default)."""
+    git_ctx = find_git_context(cwd)
+    if git_ctx is None:
+        raise ValueError("promote requires running inside a git repository.")
+    project_root, common_dir, repo_name = git_ctx
+
+    with file_lock(cfg.sync_lock_path):
+        conn = connect_rw(cfg.db_path)
+        try:
+            old_row, old_path, raw_bytes, meta, body = _validate_promote_source(
+                cfg, conn, id_or_prefix, project_root, allow_redacted
+            )
+            expected_sha = sha256_bytes(raw_bytes)
+            old_text = raw_bytes.decode("utf-8")
+            now = _now_iso()
+
+            clean_body = strip_invisible_unicode(redact_secrets(body)).strip()
+            if not clean_body:
+                raise ValueError("Memory content is empty after sanitization.")
+            raw_title = str(meta.get("title") or derive_title(clean_body))
+            clean_title = strip_invisible_unicode(redact_secrets(raw_title)).strip() or derive_title(clean_body)
+            clean_ref = _relativize_ref(str(meta.get("source_ref") or ""), project_root)
+
+            proj_tag_lower = f"project:{repo_name}".lower()
+            new_tags = [t for t in normalize_tags(meta.get("tags") or []) if t.lower() != proj_tag_lower]
+            if not new_tags:
+                new_tags = ["memory"]
+
+            new_card_id = str(uuid.uuid4()) if keep_global else str(meta.get("id") or old_row["card_id"])
+            fname = f"{now[:10]}_{slugify(clean_title)}_{new_card_id[:8]}.md"
+            target_path = project_root / ".rotless" / "memories" / fname
+            proj_hash = sha256_text(str(project_root.resolve()))[:8]
+            target_doc_id = f"mem:proj:{proj_hash}:{new_card_id}"
+            if not force and (
+                target_path.exists()
+                or conn.execute("SELECT 1 FROM documents WHERE doc_id = ?", (target_doc_id,)).fetchone() is not None
+            ):
+                raise ValueError(f"Target project card already exists: {target_path}. Pass --force to overwrite.")
+
+            promoted_meta: dict[str, Any] = {
+                "id": new_card_id,
+                "title": clean_title,
+                "type": str(meta.get("type") or "learning"),
+                "tags": new_tags,
+                "status": "stable",
+                "created_at": str(meta.get("created_at") or now),
+                "updated_at": now,
+                "source_session": str(meta.get("source_session") or ""),
+                "source_ref": clean_ref,
+            }
+            if str(meta.get("stale_after") or "").strip():
+                promoted_meta["stale_after"] = str(meta["stale_after"]).strip()
+            if str(meta.get("verified_at") or "").strip():
+                promoted_meta["verified_at"] = str(meta["verified_at"]).strip()
+            promoted_text = format_frontmatter(promoted_meta) + clean_body + "\n"
+
+            old_diff = ""
+            updated_old_text = ""
+            if keep_global:
+                old_meta = dict(meta)
+                old_meta["status"] = "superseded"
+                old_meta["superseded_by"] = new_card_id
+                old_meta["updated_at"] = now
+                updated_old_text = format_frontmatter(old_meta) + body
+                old_diff = "".join(
+                    difflib.unified_diff(
+                        old_text.splitlines(keepends=True),
+                        updated_old_text.splitlines(keepends=True),
+                        fromfile=f"a/{old_path.name}",
+                        tofile=f"b/{old_path.name}",
+                    )
+                )
+
+            mode = "keep_global" if keep_global else "move"
+            if not apply:
+                return {
+                    "applied": False,
+                    "mode": mode,
+                    "old_doc_id": str(old_row["doc_id"]),
+                    "old_path": str(old_path),
+                    "target_path": str(target_path),
+                    "new_doc_id": target_doc_id,
+                    "new_card_id": new_card_id,
+                    "preview": promoted_text,
+                    "old_diff": old_diff,
+                }
+
+            if sha256_bytes(old_path.read_bytes()) != expected_sha:
+                raise CASConflictError(f"CAS conflict on {old_path} before promote.")
+
+            atomic_write_text(target_path, promoted_text, allowed_root=project_root, mode=0o644)
+            repo_key = sha256_text(str(common_dir.resolve()))[:8]
+            trust_project(conn, project_root, repo_key, repo_name)
+            new_doc = load_memory_file(
+                target_path,
+                cfg,
+                origin="project",
+                project_root=str(project_root.resolve()),
+                repo_key=repo_key,
+            )
+            if new_doc is not None:
+                upsert_document(conn, new_doc)
+
+            if keep_global:
+                atomic_write_text(
+                    old_path,
+                    updated_old_text,
+                    expected_sha256=expected_sha,
+                    allowed_root=cfg.memories_dir,
+                )
+                old_doc = load_memory_file(old_path, cfg, origin="global")
+                if old_doc is not None:
+                    upsert_document(conn, old_doc)
+            else:
+                if sha256_bytes(old_path.read_bytes()) != expected_sha:
+                    raise CASConflictError(f"CAS conflict on {old_path} during cleanup.")
+                old_path.unlink()
+                delete_document(conn, str(old_row["doc_id"]))
+
+            conn.commit()
+            return {
+                "applied": True,
+                "mode": mode,
+                "old_doc_id": str(old_row["doc_id"]),
+                "new_doc_id": new_doc.doc_id if new_doc else target_doc_id,
+                "new_card_id": new_card_id,
+                "old_path": str(old_path),
+                "target_path": str(target_path),
+            }
+        finally:
+            conn.close()

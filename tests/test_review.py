@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from rotless.config import RotlessConfig
+from rotless.models import ReviewCandidate
 from rotless.review import run_review
 from rotless.store import connect_ro
 from rotless.sync import run_sync
@@ -63,3 +64,38 @@ def test_review_approve_local_supersede_ignore_dedupe(
     assert run_review(cfg, days=30, no_sync=True, as_json=True, cwd=fake_git_repo) == 0
     after = json.loads(capsys.readouterr().out)
     assert after["pending_count"] < payload["pending_count"]
+
+
+def test_review_local_save_fail_closed_and_edit_routing(
+    cfg: RotlessConfig,
+    fake_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys,
+) -> None:
+    secret_cand = ReviewCandidate(
+        candidate_hash="cand-secret-01",
+        kind="correction",
+        title="Avoid leaking local paths",
+        body="Read file from /Users/alice/.env with token sk-proj-abcdefghijklmnop1234",
+        tags=["pitfall"],
+        source_session="claude-code:s1",
+        source_ref="",
+        signal_summary="user correction (en)",
+    )
+    monkeypatch.setattr(
+        "rotless.review._collect_pending",
+        lambda *_args, **_kwargs: (1, [secret_cand]),
+    )
+
+    # First try [l] (blocked fail-closed), then [e]dit -> sanitized -> [l]ocal save succeeds.
+    monkeypatch.setattr(
+        "rotless.review._edit_in_editor",
+        lambda _c: ("Sanitized pitfall", ["pitfall"], "Never commit credentials or workstation paths."),
+    )
+    answers = iter(["l", "e", "l"])
+    assert run_review(cfg, no_sync=True, cwd=fake_git_repo, prompt_fn=lambda _: next(answers)) == 0
+    err = capsys.readouterr().err
+    assert "Refusing --local write" in err
+    local_files = list((fake_git_repo / ".rotless" / "memories").glob("*.md"))
+    assert len(local_files) == 1
+    assert "Never commit credentials" in local_files[0].read_text(encoding="utf-8")

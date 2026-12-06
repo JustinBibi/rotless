@@ -7,7 +7,9 @@ import time
 from pathlib import Path
 
 from rotless.config import RotlessConfig
-from rotless.store import connect_rw, trust_project
+from rotless.fs_atomic import sha256_text
+from rotless.models import ChunkSpec, DocSpec
+from rotless.store import connect_rw, trust_project, upsert_document
 from rotless.vault import add_card
 from rotless.warmup import emit_warmup_output, run_warmup
 
@@ -74,3 +76,47 @@ def test_warmup_hook_formats_and_tty_empty_message(
     t0 = time.monotonic()
     run_warmup(cfg, cwd=tmp_path)
     assert (time.monotonic() - t0) * 1000 < 50.0
+
+
+def test_warmup_multi_chunk_global_card_has_no_overlap_duplication(
+    cfg: RotlessConfig,
+    tmp_path: Path,
+) -> None:
+    body = "Intro paragraph.\n\n" + " ".join(f"token{i}" for i in range(260)) + "\n\nFinal line."
+    add_card(cfg, body, tags="global", title="Long Global Rule")
+
+    # DB-only fallback row with multi-chunk overlap should stitch cleanly in chunk_idx order.
+    conn = connect_rw(cfg.db_path)
+    upsert_document(
+        conn,
+        DocSpec(
+            doc_id="mem:global:dbonly",
+            card_id="dbonly",
+            scope="memory",
+            origin="global",
+            project_root="",
+            repo_key="",
+            source="learning",
+            title="DB Fallback Card",
+            path="",
+            tags=["global"],
+            source_session="",
+            source_ref="",
+            mtime=1.0,
+            content_hash=sha256_text("dbonly"),
+            updated_at="2025-01-01T00:00:00Z",
+            chunks=[
+                ChunkSpec(0, None, None, "2025-01-01T00:00:00Z", "Alpha block OVERLAP_SEGMENT_TOKEN_1234", sha256_text("a")),
+                ChunkSpec(1, None, None, "2025-01-01T00:00:00Z", "OVERLAP_SEGMENT_TOKEN_1234 Beta block", sha256_text("b")),
+            ],
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    res = run_warmup(cfg, cwd=tmp_path, budget=8000)
+    ctx = res["context_text"]
+    assert ctx.count("token130 ") == 1
+    assert "Final line." in ctx
+    assert ctx.count("OVERLAP_SEGMENT_TOKEN_1234") == 1
+    assert "Alpha block OVERLAP_SEGMENT_TOKEN_1234 Beta block" in ctx

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import os
 import stat
 from datetime import datetime, timezone
@@ -9,10 +10,18 @@ from pathlib import Path
 from typing import Any
 
 from .config import RotlessConfig
-from .fs_atomic import find_git_context, safe_iter_markdown
+from .fs_atomic import atomic_write_text, file_lock, find_git_context, safe_iter_markdown, sha256_bytes
 from .sources import load_memory_file
-from .store import DEMOTED_STATUSES, connect_ro, is_project_trusted
-from .text_utils import has_invisible_unicode, is_stale, is_verification_stale, tokenize_for_fts
+from .store import DEMOTED_STATUSES, connect_ro, connect_rw, is_project_trusted, upsert_document
+from .text_utils import (
+    format_frontmatter,
+    has_invisible_unicode,
+    is_stale,
+    is_verification_stale,
+    parse_frontmatter,
+    strip_invisible_unicode,
+    tokenize_for_fts,
+)
 
 
 def _title_tokens(text: str) -> set[str]:
@@ -41,6 +50,9 @@ def _collect_local_rows(cfg: RotlessConfig, cwd: Path | None) -> list[dict[str, 
             {
                 "doc_id": doc.doc_id,
                 "card_id": doc.card_id,
+                "origin": doc.origin,
+                "project_root": doc.project_root,
+                "repo_key": doc.repo_key,
                 "title": doc.title,
                 "path": doc.path,
                 "updated_at": doc.updated_at,
@@ -190,4 +202,196 @@ def run_lint(
         "invisible_unicode": invisible_unicode,
         "insecure_permissions": insecure_permissions,
         "duplicate_candidates": duplicates,
+    }
+
+
+def _load_lint_row_map(cfg: RotlessConfig, local_only: bool, cwd: Path | None) -> dict[str, dict[str, Any]]:
+    if local_only:
+        return {str(r["doc_id"]): r for r in _collect_local_rows(cfg, cwd)}
+    conn = connect_ro(cfg.db_path, busy_timeout_ms=2000)
+    if conn is None:
+        return {}
+    try:
+        rows = conn.execute(
+            "SELECT doc_id, origin, project_root, repo_key, path FROM documents WHERE scope = 'memory'"
+        ).fetchall()
+        return {str(r["doc_id"]): dict(r) for r in rows}
+    finally:
+        conn.close()
+
+
+def _plan_card_patches(
+    cfg: RotlessConfig,
+    before: dict[str, Any],
+    row_map: dict[str, dict[str, Any]],
+    now_iso: str,
+) -> list[dict[str, Any]]:
+    broken_ids = {str(item["doc_id"]) for item in before["broken_supersedes"]}
+    unicode_ids = {str(item["doc_id"]) for item in before["invisible_unicode"]}
+    status_ids = {
+        str(item["doc_id"])
+        for item in before["status_mismatches"]
+        if str(item["doc_id"]) not in broken_ids
+    }
+
+    by_path: dict[str, dict[str, Any]] = {}
+    for did in sorted(unicode_ids | status_ids):
+        row = row_map.get(did)
+        if not row:
+            continue
+        pstr = str(row.get("path") or "")
+        if not pstr:
+            continue
+        entry = by_path.setdefault(pstr, {"doc_id": did, "row": row, "reasons": []})
+        if did in unicode_ids:
+            entry["reasons"].append("invisible_unicode")
+        if did in status_ids:
+            entry["reasons"].append("status_mismatch")
+
+    patches: list[dict[str, Any]] = []
+    for pstr, info in by_path.items():
+        row = info["row"]
+        fpath = Path(pstr)
+        if fpath.is_symlink() or not fpath.is_file():
+            continue
+        origin = str(row.get("origin") or "global")
+        proj_root = str(row.get("project_root") or "")
+        allowed_root = Path(proj_root) if (origin == "project" and proj_root) else cfg.memories_dir
+        if not allowed_root.exists() or allowed_root.is_symlink():
+            continue
+        if not fpath.resolve(strict=True).is_relative_to(allowed_root.resolve(strict=True)):
+            continue
+
+        raw_bytes = fpath.read_bytes()
+        expected_sha = sha256_bytes(raw_bytes)
+        old_text = raw_bytes.decode("utf-8", errors="replace")
+        patched = old_text
+        if "invisible_unicode" in info["reasons"]:
+            patched = strip_invisible_unicode(patched)
+        if "status_mismatch" in info["reasons"]:
+            meta, body = parse_frontmatter(patched)
+            meta["status"] = "superseded"
+            meta["updated_at"] = now_iso
+            patched = format_frontmatter(meta) + body
+        if patched == old_text:
+            continue
+        diff = "".join(
+            difflib.unified_diff(
+                old_text.splitlines(keepends=True),
+                patched.splitlines(keepends=True),
+                fromfile=f"a/{fpath.name}",
+                tofile=f"b/{fpath.name}",
+            )
+        )
+        patches.append(
+            {
+                "kind": "file_patch",
+                "doc_id": info["doc_id"],
+                "path": str(fpath),
+                "reasons": info["reasons"],
+                "diff": diff,
+                "_patched": patched,
+                "_expected_sha": expected_sha,
+                "_allowed_root": allowed_root,
+                "_origin": origin,
+                "_project_root": proj_root,
+                "_repo_key": str(row.get("repo_key") or ""),
+            }
+        )
+    return patches
+
+
+def fix_lint_issues(
+    cfg: RotlessConfig,
+    *,
+    local_only: bool = False,
+    cwd: Path | None = None,
+    apply: bool = False,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Plan or apply deterministic lint fixes (permissions, invisible Unicode, valid status mismatches)."""
+    ref_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    now_iso = ref_now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    before = run_lint(cfg, local_only=local_only, cwd=cwd, now=ref_now)
+    row_map = _load_lint_row_map(cfg, local_only=local_only, cwd=cwd)
+
+    perm_plans = [
+        {
+            "kind": "permission",
+            "name": item["name"],
+            "path": item["path"],
+            "from_mode": item["mode"],
+            "to_mode": item["expected"],
+        }
+        for item in ([] if local_only else before["insecure_permissions"])
+    ]
+    file_patches = _plan_card_patches(cfg, before, row_map, now_iso)
+    public_fixes = [
+        *perm_plans,
+        *[
+            {k: v for k, v in p.items() if not k.startswith("_")}
+            for p in file_patches
+        ],
+    ]
+
+    if not apply:
+        remaining = {
+            k: before[k]
+            for k in ("stale_notes", "stale_verifications", "broken_supersedes")
+            if before[k]
+        }
+        return {
+            "applied": False,
+            "fix_count": len(public_fixes),
+            "fixes": public_fixes,
+            "remaining_manual": remaining,
+            "report": before,
+        }
+
+    with file_lock(cfg.sync_lock_path):
+        for pitem in perm_plans:
+            target = Path(pitem["path"])
+            if target.exists() and not target.is_symlink():
+                os.chmod(target, int(pitem["to_mode"], 8))
+
+        reloaded: list[Any] = []
+        for patch in file_patches:
+            fpath = Path(patch["path"])
+            atomic_write_text(
+                fpath,
+                patch["_patched"],
+                expected_sha256=patch["_expected_sha"],
+                allowed_root=patch["_allowed_root"],
+            )
+            doc = load_memory_file(
+                fpath,
+                cfg,
+                origin=patch["_origin"],
+                project_root=patch["_project_root"],
+                repo_key=patch["_repo_key"],
+            )
+            if doc is not None:
+                reloaded.append(doc)
+
+        if reloaded and (not local_only or cfg.db_path.is_file()):
+            conn = connect_rw(cfg.db_path)
+            try:
+                for doc in reloaded:
+                    upsert_document(conn, doc)
+                conn.commit()
+            finally:
+                conn.close()
+
+    after = run_lint(cfg, local_only=local_only, cwd=cwd, now=ref_now)
+    remaining_after = {
+        k: after[k]
+        for k in ("stale_notes", "stale_verifications", "broken_supersedes")
+        if after[k]
+    }
+    return {
+        "applied": True,
+        "fix_count": len(public_fixes),
+        "fixes": public_fixes,
+        "remaining_manual": remaining_after,
+        "report": after,
     }

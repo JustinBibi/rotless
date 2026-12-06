@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 from rotless.text_utils import (
+    build_fts_queries,
     build_fts_query,
     chunk_text,
     derive_title,
@@ -13,6 +14,7 @@ from rotless.text_utils import (
     is_verification_stale,
     normalize_tags,
     parse_frontmatter,
+    stitch_overlapping_chunks,
     tokenize_for_fts,
 )
 
@@ -74,3 +76,27 @@ def test_chunk_and_helpers() -> None:
     assert derive_title("# [SQLite] Lock Fix\nDetails") == "SQLite] Lock Fix" or "Lock Fix" in derive_title("# Lock Fix")
     chunks = chunk_text("A " * 500, max_chars=200, overlap_chars=40)
     assert len(chunks) > 2
+
+
+def test_build_fts_queries_and_overlap_stitching() -> None:
+    and_q, or_q = build_fts_queries("sqlite lock timeout")
+    assert '"sqlite"' in and_q and " AND " in and_q
+    assert '"sqlite"' in or_q and " OR " in or_q
+
+    cjk_and, cjk_or = build_fts_queries("抗腐化记忆")
+    assert '"抗腐"' in cjk_and and '"腐化"' in cjk_and and " AND " in cjk_and
+    assert " OR " in cjk_or
+
+    single_and, single_or = build_fts_queries("SessionStart")
+    assert single_and == single_or
+    assert '"sessionstart"' in single_and and '"session"' in single_and
+
+    assert build_fts_queries("--- ***") == ("", "")
+
+    body = "Line one explanation.\n\n" + " ".join(f"word{i}" for i in range(180)) + "\n\nTail ending."
+    parts = chunk_text(body, max_chars=240, overlap_chars=60)
+    assert len(parts) >= 3
+    stitched = stitch_overlapping_chunks(parts)
+    assert stitched.startswith("Line one explanation.")
+    assert stitched.endswith("Tail ending.")
+    assert stitched.count("word80 ") == 1

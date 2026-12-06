@@ -13,7 +13,14 @@ from .config import RotlessConfig
 from .fs_atomic import find_git_context, safe_iter_markdown
 from .sources import load_memory_file
 from .store import DEMOTED_STATUSES, connect_ro, is_project_trusted
-from .text_utils import fence_untrusted, is_stale, parse_frontmatter, redact_secrets, strip_invisible_unicode
+from .text_utils import (
+    fence_untrusted,
+    is_stale,
+    parse_frontmatter,
+    redact_secrets,
+    stitch_overlapping_chunks,
+    strip_invisible_unicode,
+)
 
 
 def resolve_warmup_cwd(explicit_cwd: str | Path | None = None) -> Path:
@@ -75,26 +82,52 @@ def _load_trusted_project_cards(
     return cards
 
 
+def _read_global_card_body(conn: Any, cfg: RotlessConfig, doc_id: str, path_str: str) -> str:
+    """Read clean card body from confined global Markdown file, or stitch ordered SQLite chunks."""
+    if path_str:
+        fpath = Path(path_str)
+        try:
+            if (
+                not fpath.is_symlink()
+                and fpath.is_file()
+                and cfg.memories_dir.exists()
+                and not cfg.memories_dir.is_symlink()
+            ):
+                root_real = cfg.memories_dir.resolve(strict=True)
+                file_real = fpath.resolve(strict=True)
+                if file_real.is_relative_to(root_real) and file_real.stat().st_size <= 262144:
+                    _, raw_body = parse_frontmatter(file_real.read_text(encoding="utf-8", errors="replace"))
+                    return strip_invisible_unicode(redact_secrets(raw_body)).strip()
+        except OSError:
+            pass
+
+    chunk_rows = conn.execute(
+        "SELECT raw_text FROM chunks WHERE doc_id = ? ORDER BY chunk_idx ASC",
+        (doc_id,),
+    ).fetchall()
+    stitched = stitch_overlapping_chunks([str(r["raw_text"]) for r in chunk_rows])
+    return strip_invisible_unicode(redact_secrets(stitched)).strip()
+
+
 def _load_global_cards(
     conn: Any,
+    cfg: RotlessConfig,
     repo_name: str,
     include_global_fallback: bool,
+    max_candidates: int,
 ) -> list[dict[str, Any]]:
     if conn is None:
         return []
     rows = conn.execute(
-        "SELECT d.doc_id, d.card_id, d.title, d.tags, d.updated_at, d.status, d.stale_after, "
-        "GROUP_CONCAT(c.raw_text, '\n\n') AS full_text "
-        "FROM documents d "
-        "LEFT JOIN chunks c ON c.doc_id = d.doc_id "
-        "WHERE d.scope = 'memory' AND d.origin = 'global' "
-        "GROUP BY d.doc_id "
-        "ORDER BY d.updated_at DESC"
+        "SELECT doc_id, card_id, title, tags, path, updated_at, status, stale_after "
+        "FROM documents "
+        "WHERE scope = 'memory' AND origin = 'global' "
+        "ORDER BY updated_at DESC"
     ).fetchall()
 
     proj_tag = f"project:{repo_name}".lower() if repo_name else ""
-    project_matched: list[dict[str, Any]] = []
-    explicit_global: list[dict[str, Any]] = []
+    project_matched: list[tuple[Any, list[str], str]] = []
+    explicit_global: list[tuple[Any, list[str], str]] = []
 
     for row in rows:
         status = str(row["status"] or "stable").lower()
@@ -105,26 +138,31 @@ def _load_global_cards(
         except ValueError:
             tags = []
         tags_lower = {t.lower() for t in tags}
-        body = strip_invisible_unicode(str(row["full_text"] or "")).strip()
+        if proj_tag and proj_tag in tags_lower:
+            project_matched.append((row, tags, f"global vault tag '{proj_tag}'"))
+        elif include_global_fallback and "global" in tags_lower:
+            explicit_global.append((row, tags, "global vault explicit 'global' tag"))
+
+    out: list[dict[str, Any]] = []
+    for row, tags, reason in [*project_matched, *explicit_global]:
+        if len(out) >= max_candidates:
+            break
+        body = _read_global_card_body(conn, cfg, str(row["doc_id"]), str(row["path"] or ""))
         if not body:
             continue
-        card = {
-            "card_id": str(row["card_id"] or row["doc_id"]),
-            "doc_id": str(row["doc_id"]),
-            "title": strip_invisible_unicode(str(row["title"] or "")),
-            "tags": tags,
-            "body": body,
-            "updated_at": str(row["updated_at"] or ""),
-            "trust": "global-user",
-        }
-        if proj_tag and proj_tag in tags_lower:
-            card["reason"] = f"global vault tag '{proj_tag}'"
-            project_matched.append(card)
-        elif include_global_fallback and "global" in tags_lower:
-            card["reason"] = "global vault explicit 'global' tag"
-            explicit_global.append(card)
-
-    return project_matched + explicit_global
+        out.append(
+            {
+                "card_id": str(row["card_id"] or row["doc_id"]),
+                "doc_id": str(row["doc_id"]),
+                "title": strip_invisible_unicode(str(row["title"] or "")),
+                "tags": tags,
+                "body": body,
+                "updated_at": str(row["updated_at"] or ""),
+                "trust": "global-user",
+                "reason": reason,
+            }
+        )
+    return out
 
 
 def run_warmup(
@@ -179,7 +217,13 @@ def run_warmup(
                         )
                         explain_lines.append(f"untrusted project overlay blocked ({len(pending_files)} files)")
 
-        global_cards = _load_global_cards(conn, repo_name, cfg.warmup.include_global_fallback)
+        global_cards = _load_global_cards(
+            conn,
+            cfg,
+            repo_name,
+            cfg.warmup.include_global_fallback,
+            max_candidates=cfg.warmup.max_cards * 2,
+        )
         explain_lines.append(f"global candidate cards: {len(global_cards)}")
     finally:
         if conn is not None:

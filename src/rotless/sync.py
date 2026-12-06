@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .config import RotlessConfig, ensure_private_dir
-from .fs_atomic import file_lock, find_git_context, safe_iter_markdown
+from .fs_atomic import file_lock, find_git_context, safe_iter_markdown, sha256_text
 from .sources import collect_memories, collect_protected_source_sessions, collect_sessions
 from .store import (
     connect_ro,
@@ -115,20 +115,26 @@ def run_sync(
         return summary
 
 
-def _dir_needs_sync(mem_dir: Path, existing_docs: dict[str, tuple[str, float]]) -> bool:
+def _dir_needs_sync(
+    mem_dir: Path,
+    existing_docs: dict[str, tuple[str, float]],
+    *,
+    max_files: int = 2000,
+    max_bytes: int = 262144,
+) -> bool:
     if not mem_dir.is_dir():
-        return False
-    files = safe_iter_markdown(mem_dir, max_files=2000, max_bytes=262144)
-    seen_paths = 0
+        return bool(existing_docs)
+    files = safe_iter_markdown(mem_dir, max_files=max_files, max_bytes=max_bytes)
+    if len(files) != len(existing_docs):
+        return True
     latest_existing = max((mt for _, mt in existing_docs.values()), default=0.0)
     for fpath in files:
-        seen_paths += 1
         try:
             if fpath.stat().st_mtime > latest_existing + 1e-3:
                 return True
         except OSError:
             continue
-    return seen_paths != len(existing_docs)
+    return False
 
 
 def maybe_auto_sync(
@@ -164,30 +170,29 @@ def maybe_auto_sync(
         conn.close()
 
     global_existing = {k: v for k, v in existing.items() if k.startswith("mem:global:")}
-    if _dir_needs_sync(cfg.memories_dir, global_existing):
+    if _dir_needs_sync(cfg.memories_dir, global_existing, max_files=2000, max_bytes=262144):
         run_sync(cfg, scope="memory", warn=warn)
         return True
 
     for proj in trusted:
         root = str(proj.get("project_root") or "")
-        mem_dir = Path(root) / ".rotless" / "memories"
+        if not root:
+            continue
         if not Path(root).exists():
             run_sync(cfg, scope="memory", warn=warn)
             return True
-        if mem_dir.is_dir():
-            proj_files = safe_iter_markdown(mem_dir, max_files=200, max_bytes=65536)
-            latest = max((mt for _, mt in existing.values()), default=0.0)
-            for pf in proj_files:
-                try:
-                    if pf.stat().st_mtime > latest + 1e-3:
-                        run_sync(cfg, scope="memory", warn=warn)
-                        return True
-                except OSError:
-                    continue
+        proj_prefix = f"mem:proj:{sha256_text(root)[:8]}:"
+        proj_existing = {k: v for k, v in existing.items() if k.startswith(proj_prefix)}
+        mem_dir = Path(root) / ".rotless" / "memories"
+        if _dir_needs_sync(mem_dir, proj_existing, max_files=200, max_bytes=65536):
+            run_sync(cfg, scope="memory", warn=warn)
+            return True
 
     if current_trusted and git_ctx is not None:
         mem_dir = git_ctx[0] / ".rotless" / "memories"
-        if mem_dir.is_dir() and not any(k.startswith("mem:proj:") for k in existing):
+        cur_prefix = f"mem:proj:{sha256_text(str(git_ctx[0].resolve()))[:8]}:"
+        cur_existing = {k: v for k, v in existing.items() if k.startswith(cur_prefix)}
+        if _dir_needs_sync(mem_dir, cur_existing, max_files=200, max_bytes=65536):
             run_sync(cfg, scope="memory", warn=warn)
             return True
     return False

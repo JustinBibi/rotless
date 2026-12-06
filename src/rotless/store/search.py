@@ -7,7 +7,7 @@ import sqlite3
 from typing import Any
 
 from ..models import DocSpec
-from ..text_utils import build_fts_query, is_stale, normalize_tags, tokenize_for_fts
+from ..text_utils import build_fts_queries, is_stale, normalize_tags, tokenize_for_fts
 
 DEMOTED_STATUSES = frozenset({"deprecated", "superseded", "archived"})
 DEMOTED_WEIGHT = 0.4
@@ -144,74 +144,96 @@ def _build_hit(doc_row: sqlite3.Row, chunk_row: sqlite3.Row | None, score: float
     }
 
 
-def _dedupe_worktree_hits(hits: list[dict[str, Any]], current_repo_key: str, limit: int) -> list[dict[str, Any]]:
-    """Deduplicate identical card_id entries across git worktrees, preferring current repo."""
-    best_by_card: dict[str, dict[str, Any]] = {}
+def _dedupe_worktree_hits(
+    hits: list[dict[str, Any]],
+    current_repo_key: str,
+    limit: int,
+    *,
+    collapse_docs: bool = True,
+) -> list[dict[str, Any]]:
+    """Deduplicate identical card_id entries across git worktrees while preserving chunks when uncollapsed."""
+    chosen_doc_by_card: dict[str, tuple[str, bool]] = {}
     ordered: list[dict[str, Any]] = []
     for hit in hits:
         cid = str(hit.get("card_id") or "")
+        did = str(hit.get("doc_id") or "")
         if not cid:
             ordered.append(hit)
             continue
-        prev = best_by_card.get(cid)
+        hit_local = bool(current_repo_key and hit.get("repo_key") == current_repo_key)
+        prev = chosen_doc_by_card.get(cid)
         if prev is None:
-            best_by_card[cid] = hit
+            chosen_doc_by_card[cid] = (did, hit_local)
             ordered.append(hit)
             continue
-        hit_local = bool(current_repo_key and hit.get("repo_key") == current_repo_key)
-        prev_local = bool(current_repo_key and prev.get("repo_key") == current_repo_key)
+        prev_did, prev_local = prev
+        if did == prev_did:
+            if not collapse_docs:
+                ordered.append(hit)
+            continue
         if hit_local and not prev_local:
-            idx = ordered.index(prev)
-            ordered[idx] = hit
-            best_by_card[cid] = hit
+            ordered = [h for h in ordered if not (str(h.get("card_id") or "") == cid and str(h.get("doc_id") or "") == prev_did)]
+            chosen_doc_by_card[cid] = (did, hit_local)
+            ordered.append(hit)
     return ordered[:limit]
 
 
-def search_fts(
-    conn: sqlite3.Connection,
-    query: str,
-    scope: str = "all",
-    tags: list[str] | None = None,
-    limit: int = 10,
-    current_repo_key: str = "",
-) -> list[dict[str, Any]]:
-    """Run FTS5 BM25 search with anti-rot demotion and worktree deduplication."""
-    match_expr = build_fts_query(query)
-    if not match_expr:
-        return []
-    req_tags = tags or []
-    cand_limit = max(limit * 5, 40)
+def _collapse_by_doc(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep the highest-scoring chunk per doc_id while recording matched chunk count."""
+    best_by_doc: dict[str, dict[str, Any]] = {}
+    counts: dict[str, int] = {}
+    ordered: list[dict[str, Any]] = []
+    for hit in hits:
+        did = str(hit["doc_id"])
+        counts[did] = counts.get(did, 0) + 1
+        if did not in best_by_doc:
+            best_by_doc[did] = hit
+            ordered.append(hit)
+    for did, hit in best_by_doc.items():
+        hit["matched_chunks"] = counts[did]
+    return ordered
 
-    if scope != "all":
-        rows = conn.execute(
-            """
-            SELECT f.rowid AS chunk_id, bm25(chunks_fts, 1.0, 1.5, 2.0) AS rank_score,
-                   c.chunk_idx, c.turn_start, c.turn_end, c.timestamp, c.raw_text,
-                   d.*
-            FROM chunks_fts f
-            JOIN chunks c ON c.chunk_id = f.rowid
-            JOIN documents d ON d.doc_id = c.doc_id
-            WHERE chunks_fts MATCH ? AND d.scope = ?
-            ORDER BY rank_score ASC
-            LIMIT ?
-            """,
-            (match_expr, scope, cand_limit),
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            """
-            SELECT f.rowid AS chunk_id, bm25(chunks_fts, 1.0, 1.5, 2.0) AS rank_score,
-                   c.chunk_idx, c.turn_start, c.turn_end, c.timestamp, c.raw_text,
-                   d.*
-            FROM chunks_fts f
-            JOIN chunks c ON c.chunk_id = f.rowid
-            JOIN documents d ON d.doc_id = c.doc_id
-            WHERE chunks_fts MATCH ?
-            ORDER BY rank_score ASC
-            LIMIT ?
-            """,
-            (match_expr, cand_limit),
-        ).fetchall()
+
+def _run_fts_pass(
+    conn: sqlite3.Connection,
+    match_expr: str,
+    scope: str,
+    req_tags: list[str],
+    cand_limit: int,
+) -> list[dict[str, Any]]:
+    try:
+        if scope != "all":
+            rows = conn.execute(
+                """
+                SELECT f.rowid AS chunk_id, bm25(chunks_fts, 1.0, 1.5, 2.0) AS rank_score,
+                       c.chunk_idx, c.turn_start, c.turn_end, c.timestamp, c.raw_text,
+                       d.*
+                FROM chunks_fts f
+                JOIN chunks c ON c.chunk_id = f.rowid
+                JOIN documents d ON d.doc_id = c.doc_id
+                WHERE chunks_fts MATCH ? AND d.scope = ?
+                ORDER BY rank_score ASC
+                LIMIT ?
+                """,
+                (match_expr, scope, cand_limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT f.rowid AS chunk_id, bm25(chunks_fts, 1.0, 1.5, 2.0) AS rank_score,
+                       c.chunk_idx, c.turn_start, c.turn_end, c.timestamp, c.raw_text,
+                       d.*
+                FROM chunks_fts f
+                JOIN chunks c ON c.chunk_id = f.rowid
+                JOIN documents d ON d.doc_id = c.doc_id
+                WHERE chunks_fts MATCH ?
+                ORDER BY rank_score ASC
+                LIMIT ?
+                """,
+                (match_expr, cand_limit),
+            ).fetchall()
+    except sqlite3.OperationalError:
+        return []
 
     scored: list[tuple[float, dict[str, Any]]] = []
     for row in rows:
@@ -224,7 +246,59 @@ def search_fts(
         scored.append((score, _build_hit(row, row, score=score, match_type="fts")))
 
     scored.sort(key=lambda item: item[0], reverse=True)
-    return _dedupe_worktree_hits([item[1] for item in scored], current_repo_key, limit)
+    return [item[1] for item in scored]
+
+
+def search_fts(
+    conn: sqlite3.Connection,
+    query: str,
+    scope: str = "all",
+    tags: list[str] | None = None,
+    limit: int = 10,
+    current_repo_key: str = "",
+    collapse_docs: bool = True,
+) -> list[dict[str, Any]]:
+    """Run AND-first/OR-fallback FTS5 BM25 search with anti-rot demotion and doc collapsing."""
+    and_expr, or_expr = build_fts_queries(query)
+    if not or_expr:
+        return []
+    req_tags = tags or []
+    cand_limit = max(limit * 6, 50)
+
+    raw_and = _run_fts_pass(conn, and_expr, scope, req_tags, cand_limit)
+    if collapse_docs:
+        raw_and = _collapse_by_doc(raw_and)
+    primary = _dedupe_worktree_hits(raw_and, current_repo_key, limit, collapse_docs=collapse_docs)
+
+    if len(primary) >= limit or or_expr == and_expr:
+        return primary[:limit]
+
+    raw_or = _run_fts_pass(conn, or_expr, scope, req_tags, cand_limit)
+    if collapse_docs:
+        raw_or = _collapse_by_doc(raw_or)
+
+    seen_doc_chunks = {(str(h["doc_id"]), h.get("chunk_id")) for h in primary}
+    seen_docs = {str(h["doc_id"]) for h in primary}
+    seen_cards = {str(h["card_id"]) for h in primary if h.get("card_id")}
+
+    rem_candidates: list[dict[str, Any]] = []
+    for hit in raw_or:
+        did = str(hit["doc_id"])
+        cid = str(hit.get("card_id") or "")
+        if collapse_docs:
+            if did in seen_docs or (cid and cid in seen_cards):
+                continue
+        elif (did, hit.get("chunk_id")) in seen_doc_chunks:
+            continue
+        rem_candidates.append(hit)
+
+    fallback = _dedupe_worktree_hits(
+        rem_candidates,
+        current_repo_key,
+        limit - len(primary),
+        collapse_docs=collapse_docs,
+    )
+    return (primary + fallback)[:limit]
 
 
 def search_by_tags(

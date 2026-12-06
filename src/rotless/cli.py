@@ -144,6 +144,7 @@ def _cmd_search(args: argparse.Namespace) -> int:
                     tags=req_tags,
                     limit=args.limit,
                     current_repo_key=repo_key,
+                    collapse_docs=not args.all_chunks,
                 )
             if args.expand:
                 for hit in hits:
@@ -305,12 +306,42 @@ def _cmd_untrust(args: argparse.Namespace) -> int:
 def _cmd_lint(args: argparse.Namespace) -> int:
     import json
 
-    from .lint import run_lint
+    from .lint import fix_lint_issues, run_lint
     from .sync import maybe_auto_sync
+
+    if args.apply and not args.fix:
+        print("Error: --apply requires --fix.", file=sys.stderr)
+        return 2
 
     cfg = load_config(args.home)
     if not args.local and not args.no_sync:
         maybe_auto_sync(cfg, scope="memory", warn=_warn)
+
+    if args.fix:
+        try:
+            res = fix_lint_issues(cfg, local_only=args.local, apply=args.apply)
+        except (ValueError, OSError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res["report"]["is_healthy"] else 1
+        mode_tag = "[applied]" if res["applied"] else "[dry-run]"
+        print(f"rotless lint --fix {mode_tag}: fixes={res['fix_count']}")
+        for fix in res["fixes"]:
+            if fix["kind"] == "permission":
+                print(f"  - chmod {fix['from_mode']} -> {fix['to_mode']}: {fix['path']}")
+            else:
+                reasons = ", ".join(fix["reasons"])
+                print(f"  - patch ({reasons}): {fix['path']}")
+                if fix.get("diff"):
+                    print(fix["diff"].rstrip())
+        if not res["applied"] and res["fix_count"] > 0:
+            print("\nPass --apply to write deterministic fixes.")
+        rep = res["report"]
+        print(f"Health: memories={rep['total_memories']}, issues={rep['issue_count']}, healthy={rep['is_healthy']}")
+        return 0 if rep["is_healthy"] else 1
+
     try:
         report = run_lint(cfg, local_only=args.local)
     except ValueError as exc:
@@ -341,6 +372,68 @@ def _cmd_lint(args: argparse.Namespace) -> int:
             for item in items:
                 print(f"  - {json.dumps(item, ensure_ascii=False)}")
     return 0 if report["is_healthy"] else 1
+
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+    import json
+
+    from .vault import verify_card
+
+    cfg = load_config(args.home)
+    try:
+        res = verify_card(
+            cfg,
+            args.id,
+            stale_after=args.stale_after,
+            extend_days=args.extend,
+            clear_stale=args.clear_stale,
+        )
+    except (LookupError, ValueError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1 if isinstance(exc, LookupError) else 2
+
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    stale_info = f" (stale_after={res['stale_after']})" if res["stale_after"] else ""
+    print(f"Verified {res['doc_id']} at {res['verified_at']}{stale_info}")
+    return 0
+
+
+def _cmd_promote(args: argparse.Namespace) -> int:
+    import json
+
+    from .fs_atomic import CASConflictError
+    from .vault import promote_card
+
+    cfg = load_config(args.home)
+    try:
+        res = promote_card(
+            cfg,
+            args.id,
+            keep_global=args.keep_global,
+            allow_redacted=args.allow_redacted,
+            force=args.force,
+            apply=args.apply,
+        )
+    except (LookupError, ValueError, OSError, CASConflictError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1 if isinstance(exc, LookupError) else 2
+
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    if not res["applied"]:
+        print(
+            f"[dry-run] Would promote {res['old_doc_id']} -> {res['target_path']} "
+            f"(mode={res['mode']}, pass --apply to write)"
+        )
+        print(res["preview"].rstrip())
+        if res.get("old_diff"):
+            print("\n" + res["old_diff"].rstrip())
+        return 0
+    print(f"Promoted {res['old_doc_id']} -> {res['new_doc_id']} ({res['target_path']}, mode={res['mode']})")
+    return 0
 
 
 def _cmd_review(args: argparse.Namespace) -> int:
@@ -504,7 +597,7 @@ def build_parser() -> argparse.ArgumentParser:
     epilog = (
         "Command groups:\n"
         "  Core:             init, review, add (create), search, handoff, status (stats)\n"
-        "  Hygiene & Trust:  lint, supersede, trust, untrust, show (get), ls (list), rm (delete)\n"
+        "  Hygiene & Trust:  lint, verify, supersede, promote, trust, untrust, show (get), ls (list), rm (delete)\n"
         "  Hook & Indexing:  warmup, sync"
     )
     p = argparse.ArgumentParser(
@@ -558,6 +651,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_search.add_argument("--tags", default="")
     s_search.add_argument("-l", "--limit", type=int, default=10)
     s_search.add_argument("--expand", action="store_true")
+    s_search.add_argument("--all-chunks", action="store_true", help="Show all matching chunks instead of collapsing per doc.")
     s_search.add_argument("--no-sync", action="store_true")
     s_search.add_argument("--raw-output", action="store_true")
     s_search.add_argument("--json", action="store_true")
@@ -597,9 +691,19 @@ def build_parser() -> argparse.ArgumentParser:
     # Hygiene & Trust
     s_lint = sub.add_parser("lint", help="Audit staleness, broken links, Unicode security, and permissions.")
     s_lint.add_argument("--local", action="store_true", help="Audit only current repository .rotless/memories/.")
+    s_lint.add_argument("--fix", action="store_true", help="Preview deterministic fixes (pass --apply to write).")
+    s_lint.add_argument("--apply", action="store_true", help="Apply fixes planned by --fix atomically.")
     s_lint.add_argument("--no-sync", action="store_true")
     s_lint.add_argument("--json", action="store_true")
     s_lint.set_defaults(func=_cmd_lint)
+
+    s_ver = sub.add_parser("verify", help="Refresh verified_at timestamp on a memory card via CAS.")
+    s_ver.add_argument("id")
+    s_ver.add_argument("--stale-after", default="", help="Set new future YYYY-MM-DD or RFC3339 stale_after.")
+    s_ver.add_argument("--extend", type=int, default=None, help="Extend stale_after N days from today.")
+    s_ver.add_argument("--clear-stale", action="store_true", help="Remove stale_after from the card.")
+    s_ver.add_argument("--json", action="store_true")
+    s_ver.set_defaults(func=_cmd_verify)
 
     s_sup = sub.add_parser("supersede", help="Mark an older card superseded by an existing ID or new content.")
     s_sup.add_argument("old_id")
@@ -610,6 +714,15 @@ def build_parser() -> argparse.ArgumentParser:
     s_sup.add_argument("--apply", action="store_true", help="Apply atomic CAS update (default is dry-run diff).")
     s_sup.add_argument("--json", action="store_true")
     s_sup.set_defaults(func=_cmd_supersede)
+
+    s_prom = sub.add_parser("promote", help="Graduate a global card into <repo>/.rotless/memories/ (dry-run by default).")
+    s_prom.add_argument("id")
+    s_prom.add_argument("--keep-global", action="store_true", help="Keep global card and mark it superseded.")
+    s_prom.add_argument("--allow-redacted", action="store_true", help="Allow redacting secrets/paths instead of blocking.")
+    s_prom.add_argument("--force", action="store_true", help="Overwrite if target project file already exists.")
+    s_prom.add_argument("--apply", action="store_true", help="Apply promotion to disk (default is dry-run).")
+    s_prom.add_argument("--json", action="store_true")
+    s_prom.set_defaults(func=_cmd_promote)
 
     s_trust = sub.add_parser("trust", help="Explicitly trust a repository's .rotless/memories/ directory.")
     s_trust.add_argument("path", nargs="?", default="")
