@@ -1,0 +1,58 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rotless"
+version = "0.1.0"
+description = "Zero-key, anti-rot local memory and cross-agent handoff CLI."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = []
+authors = [
+    { name = "rotless contributors" },
+]
+keywords = ["ai-agents", "memory", "cli", "claude-code", "codex", "cursor", "sqlite", "fts5"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries",
+]
+
+[project.scripts]
+rotless = "rotless.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/JustinBibi/rotless"
+Repository = "https://github.com/JustinBibi/rotless"
+Issues = "https://github.com/JustinBibi/rotless/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+rotless = ["integrations/templates/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 110
+
+[tool.ruff.lint]
+select = ["E", "F", "S", "B"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "S105", "S106", "S603", "S607"]
+"benchmarks/*" = ["S101", "S603", "S607"]

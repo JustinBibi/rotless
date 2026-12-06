@@ -1,0 +1,662 @@
+"""Command-line interface for rotless with lazy subcommand imports."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+from typing import Any
+
+from . import __version__
+from .config import load_config
+
+
+def _warn(msg: str) -> None:
+    print(f"[rotless] WARN: {msg}", file=sys.stderr)
+
+
+def _cmd_warmup(args: argparse.Namespace) -> int:
+    from .warmup import emit_warmup_output, resolve_warmup_cwd, run_warmup
+
+    cfg = load_config(args.home, quiet=True)
+    cwd = resolve_warmup_cwd(args.cwd)
+    res = run_warmup(cfg, cwd=cwd, budget=args.budget, explain=args.explain)
+    return emit_warmup_output(res, fmt=args.format, explain=args.explain)
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    from .integrations import run_init
+
+    cfg = load_config(args.home)
+    agents = [a.strip() for a in args.agents.split(",") if a.strip()] if args.agents else None
+    try:
+        return run_init(
+            cfg,
+            agents=agents,
+            bin_path=args.bin_path,
+            dry_run=args.dry_run,
+            uninstall=args.uninstall,
+            yes=args.yes,
+            no_scan=args.no_scan,
+            as_json=args.json,
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+
+def _cmd_sync(args: argparse.Namespace) -> int:
+    from .sync import run_sync
+
+    cfg = load_config(args.home)
+    res = run_sync(cfg, scope=args.scope, dry_run=args.dry_run, force=args.force, warn=_warn)
+    if args.json:
+        import json
+
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    prefix = "[dry-run] " if args.dry_run else ""
+    for sc, info in res["scopes"].items():
+        print(
+            f"{prefix}Synced {sc}: updated={info['updated']}, skipped={info['skipped']}, "
+            f"removed={info['removed']}"
+        )
+    return 0
+
+
+def _cmd_add(args: argparse.Namespace) -> int:
+    import json
+
+    from .vault import DuplicateCardError, add_card
+
+    cfg = load_config(args.home)
+    raw_content = sys.stdin.read() if args.content == "-" else args.content
+    try:
+        res = add_card(
+            cfg,
+            raw_content,
+            tags=args.tags or "",
+            title=args.title,
+            card_type=args.type,
+            local=args.local,
+            stale_after=args.stale_after,
+            verified=args.verified,
+            source_session=args.source_session,
+            source_ref=args.source_ref,
+            force=args.force,
+            allow_redacted=args.allow_redacted,
+            auto_project_tag=not args.no_project_tag,
+        )
+    except DuplicateCardError as exc:
+        print(f"Duplicate warning ({exc.report['create_safety']}): similar active memory found.", file=sys.stderr)
+        for m in exc.report["matches"]:
+            print(f"  - {m['doc_id']} | {m['title']} ({m['reason']})", file=sys.stderr)
+        print("Pass --force to create anyway, or use `rotless supersede`.", file=sys.stderr)
+        return 1
+    except (ValueError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(f"Added {res['id']} ({res['origin']}) -> {res['path']}")
+    return 0
+
+
+def _cmd_search(args: argparse.Namespace) -> int:
+    import json
+    import secrets
+    import time
+
+    from .fs_atomic import find_git_context, sha256_text
+    from .store import connect_ro, expand_doc_context, search_by_tags, search_fts
+    from .sync import maybe_auto_sync
+    from .text_utils import fence_untrusted, normalize_tags
+
+    t0 = time.monotonic()
+    cfg = load_config(args.home)
+    query = (args.query_pos or args.query or "").strip()
+    req_tags = normalize_tags(args.tags or "")
+    if not query and not req_tags:
+        print("Error: provide a search query or --tags", file=sys.stderr)
+        return 2
+
+    if not args.no_sync:
+        sync_scope = "all" if args.scope in ("all", "session") else "memory"
+        maybe_auto_sync(cfg, scope=sync_scope, warn=_warn)
+
+    git_ctx = find_git_context()
+    repo_key = sha256_text(str(git_ctx[1].resolve()))[:8] if git_ctx else ""
+
+    conn = connect_ro(cfg.db_path, busy_timeout_ms=1000)
+    if conn is None:
+        hits: list[dict[str, Any]] = []
+    else:
+        try:
+            if not query:
+                hits = search_by_tags(conn, args.scope, req_tags, limit=args.limit, current_repo_key=repo_key)
+            else:
+                hits = search_fts(
+                    conn,
+                    query,
+                    scope=args.scope,
+                    tags=req_tags,
+                    limit=args.limit,
+                    current_repo_key=repo_key,
+                )
+            if args.expand:
+                for hit in hits:
+                    hit["expanded_text"] = expand_doc_context(conn, hit["doc_id"], hit.get("chunk_idx", 0))
+        finally:
+            conn.close()
+
+    elapsed_ms = round((time.monotonic() - t0) * 1000, 1)
+    if args.json:
+        print(json.dumps({"total": len(hits), "elapsed_ms": elapsed_ms, "results": hits}, ensure_ascii=False, indent=2))
+        return 0
+
+    print(f"Found {len(hits)} result(s) ({elapsed_ms} ms)")
+    nonce = secrets.token_hex(6)
+    for idx, h in enumerate(hits, 1):
+        tags_str = ", ".join(h["tags"]) if h["tags"] else "-"
+        badges: list[str] = []
+        status = str(h.get("status") or "stable").lower()
+        if status in ("superseded", "deprecated", "archived"):
+            sup = h.get("superseded_by")
+            badges.append(f"{status.upper()} -> {sup}" if sup else status.upper())
+        if h.get("is_stale"):
+            badges.append("STALE")
+        badge_str = f" [{' | '.join(badges)}]" if badges else ""
+        print(f"\n[{idx}] ({h['scope']}/{h['origin']}) {h['title']}{badge_str} | score={h['score']}")
+        print(f"    id: {h['doc_id']} | tags: {tags_str}")
+        if h["source_session"]:
+            print(f"    session: {h['source_session']}")
+        body = h.get("expanded_text") or h.get("text") or ""
+        snippet = body if args.expand else (body[:320] + ("..." if len(body) > 320 else ""))
+        if not args.raw_output:
+            trust = "project-repo" if h["origin"] == "project" else ("session-log" if h["scope"] == "session" else "global-user")
+            snippet = fence_untrusted(str(h["doc_id"]), snippet, trust=trust, nonce=nonce)
+        for line in snippet.splitlines():
+            print(f"    | {line}")
+    return 0
+
+
+def _cmd_supersede(args: argparse.Namespace) -> int:
+    import json
+
+    from .vault import supersede_card
+
+    cfg = load_config(args.home)
+    new_content = args.new_content
+    if new_content == "-":
+        new_content = sys.stdin.read()
+    try:
+        res = supersede_card(
+            cfg,
+            args.old_id,
+            by_id=args.by or None,
+            new_content=new_content,
+            tags=args.tags or "",
+            title=args.title,
+            apply=args.apply,
+        )
+    except (LookupError, ValueError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1 if isinstance(exc, LookupError) else 2
+
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    if not res["applied"]:
+        print(f"[dry-run] Would supersede {res['old_doc_id']} -> {res['new_doc_id']} (pass --apply to write)")
+        print(res["diff"])
+        return 0
+    print(f"Superseded {res['old_doc_id']} -> {res['new_doc_id']}")
+    return 0
+
+
+def _cmd_trust(args: argparse.Namespace) -> int:
+    import json
+
+    from .fs_atomic import find_git_context, safe_iter_markdown, sha256_text
+    from .store import connect_ro, connect_rw, list_registered_projects, trust_project
+
+    cfg = load_config(args.home)
+    if args.list:
+        conn = connect_ro(cfg.db_path, busy_timeout_ms=500)
+        items = list_registered_projects(conn, trusted_only=True) if conn else []
+        if conn:
+            conn.close()
+        if args.json:
+            print(json.dumps({"trusted_projects": items}, ensure_ascii=False, indent=2))
+            return 0
+        if not items:
+            print("No trusted project overlays.")
+            return 0
+        for p in items:
+            print(f"- {p['repo_name']} ({p['project_root']}) | trusted_at={p['trusted_at']}")
+        return 0
+
+    target = Path(args.path).expanduser() if args.path else Path.cwd()
+    git_ctx = find_git_context(target)
+    if git_ctx is None:
+        print(f"Error: {target} is not inside a git repository.", file=sys.stderr)
+        return 2
+    project_root, common_dir, repo_name = git_ctx
+    mem_dir = project_root / ".rotless" / "memories"
+    files = safe_iter_markdown(mem_dir, max_files=200, max_bytes=65536) if mem_dir.is_dir() else []
+
+    conn = connect_rw(cfg.db_path)
+    try:
+        repo_key = sha256_text(str(common_dir.resolve()))[:8]
+        ts = trust_project(conn, project_root, repo_key, repo_name)
+        conn.commit()
+    finally:
+        conn.close()
+
+    from .sync import maybe_auto_sync
+
+    maybe_auto_sync(cfg, scope="memory", cwd=project_root, warn=_warn)
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "trusted": True,
+                    "repo_name": repo_name,
+                    "project_root": str(project_root),
+                    "memory_files": len(files),
+                    "trusted_at": ts,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+    print(f"Trusted {repo_name} ({project_root}) [{len(files)} memory file(s)].")
+    return 0
+
+
+def _cmd_untrust(args: argparse.Namespace) -> int:
+    import json
+
+    from .fs_atomic import find_git_context
+    from .store import connect_rw, untrust_project
+
+    cfg = load_config(args.home)
+    target = Path(args.path).expanduser() if args.path else Path.cwd()
+    git_ctx = find_git_context(target)
+    proj_root = git_ctx[0] if git_ctx else target.resolve()
+
+    conn = connect_rw(cfg.db_path)
+    try:
+        changed = untrust_project(conn, proj_root)
+        conn.commit()
+    finally:
+        conn.close()
+
+    if args.json:
+        print(json.dumps({"untrusted": changed, "project_root": str(proj_root)}, ensure_ascii=False, indent=2))
+        return 0
+    print(f"Untrusted {proj_root}." if changed else f"Not trusted: {proj_root}")
+    return 0
+
+
+def _cmd_lint(args: argparse.Namespace) -> int:
+    import json
+
+    from .lint import run_lint
+    from .sync import maybe_auto_sync
+
+    cfg = load_config(args.home)
+    if not args.local and not args.no_sync:
+        maybe_auto_sync(cfg, scope="memory", warn=_warn)
+    try:
+        report = run_lint(cfg, local_only=args.local)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if report["is_healthy"] else 1
+
+    print(
+        f"rotless lint: memories={report['total_memories']}, "
+        f"issues={report['issue_count']}, healthy={report['is_healthy']}"
+    )
+    labels = (
+        ("stale_notes", "Stale notes"),
+        ("stale_verifications", "Stale verifications"),
+        ("broken_supersedes", "Broken superseded_by links"),
+        ("status_mismatches", "Status mismatches"),
+        ("invisible_unicode", "Security: invisible Unicode detected"),
+        ("insecure_permissions", "Security: overly permissive file modes"),
+        ("duplicate_candidates", "Potential duplicate memories"),
+    )
+    for key, label in labels:
+        items = report[key]
+        if items:
+            print(f"\n[{label}] ({len(items)})")
+            for item in items:
+                print(f"  - {json.dumps(item, ensure_ascii=False)}")
+    return 0 if report["is_healthy"] else 1
+
+
+def _cmd_review(args: argparse.Namespace) -> int:
+    from .review import run_review
+
+    cfg = load_config(args.home)
+    return run_review(
+        cfg,
+        days=args.days,
+        limit=args.limit,
+        no_sync=args.no_sync,
+        as_json=args.json,
+    )
+
+
+def _cmd_handoff(args: argparse.Namespace) -> int:
+    from .handoff import run_handoff_list, run_handoff_search, run_handoff_show
+
+    if args.handoff_cmd == "list":
+        return run_handoff_list(source=args.source, limit=args.limit, as_json=args.json)
+    if args.handoff_cmd == "search":
+        return run_handoff_search(args.query, source=args.source, limit=args.limit, as_json=args.json)
+    if args.handoff_cmd == "show":
+        return run_handoff_show(
+            args.session_id,
+            source=args.source,
+            mode=args.mode,
+            tail=args.tail,
+            turn_range=args.range,
+            max_chars=args.max_chars,
+            include_tools=args.include_tools,
+            raw_mode=args.raw,
+            as_json=args.json,
+        )
+    return 2
+
+
+def _cmd_show(args: argparse.Namespace) -> int:
+    from .store import connect_ro, resolve_document
+
+    cfg = load_config(args.home)
+    conn = connect_ro(cfg.db_path, busy_timeout_ms=500)
+    if conn is None:
+        print(f"Not found: {args.id}", file=sys.stderr)
+        return 1
+    try:
+        row = resolve_document(conn, args.id)
+        if row is None:
+            print(f"Not found: {args.id}", file=sys.stderr)
+            return 1
+        p = Path(str(row["path"]))
+        if str(row["scope"]) == "memory" and p.is_file() and not p.is_symlink():
+            print(p.read_text(encoding="utf-8"))
+            return 0
+        chunks = conn.execute(
+            "SELECT raw_text FROM chunks WHERE doc_id = ? ORDER BY chunk_idx ASC",
+            (row["doc_id"],),
+        ).fetchall()
+        print(f"# {row['title']} ({row['doc_id']})\n")
+        print("\n---\n".join(str(c["raw_text"]) for c in chunks))
+        return 0
+    finally:
+        conn.close()
+
+
+def _cmd_ls(args: argparse.Namespace) -> int:
+    import json
+
+    from .store import connect_ro, search_by_tags
+    from .text_utils import normalize_tags
+
+    cfg = load_config(args.home)
+    req_tags = normalize_tags(args.tags or "")
+    conn = connect_ro(cfg.db_path, busy_timeout_ms=500)
+    hits = search_by_tags(conn, args.scope, req_tags, limit=args.limit) if conn else []
+    if conn:
+        conn.close()
+    if args.json:
+        print(json.dumps({"total": len(hits), "items": hits}, ensure_ascii=False, indent=2))
+        return 0
+    for h in hits:
+        print(f"{h['doc_id']} | [{','.join(h['tags'])}] | {h['title']}")
+    print(f"Shown: {len(hits)}")
+    return 0
+
+
+def _cmd_rm(args: argparse.Namespace) -> int:
+    from .vault import delete_card
+
+    cfg = load_config(args.home)
+    try:
+        res = delete_card(cfg, args.id)
+        print(f"Deleted {res['deleted']} ({Path(res['path']).name})")
+        return 0
+    except (LookupError, ValueError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1 if isinstance(exc, LookupError) else 2
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    import json
+
+    from .fs_atomic import find_git_context
+    from .integrations import build_adapters
+    from .lint import run_lint
+    from .store import connect_ro, get_sync_meta, is_project_trusted, list_registered_projects
+
+    cfg = load_config(args.home)
+    db_size_mb = round(cfg.db_path.stat().st_size / (1024 * 1024), 3) if cfg.db_path.is_file() else 0.0
+    counts: dict[str, int] = {"memory": 0, "session": 0}
+    last_sync: dict[str, str] = {"memory": "never", "session": "never"}
+    trusted_projs: list[dict[str, Any]] = []
+    cur_trusted = False
+    git_ctx = find_git_context()
+
+    conn = connect_ro(cfg.db_path, busy_timeout_ms=500)
+    if conn is not None:
+        try:
+            for sc in ("memory", "session"):
+                counts[sc] = int(conn.execute("SELECT COUNT(*) FROM documents WHERE scope = ?", (sc,)).fetchone()[0])
+                last_sync[sc] = get_sync_meta(conn, f"last_sync:{sc}") or "never"
+            trusted_projs = list_registered_projects(conn, trusted_only=True)
+            if git_ctx is not None:
+                cur_trusted = is_project_trusted(conn, git_ctx[0])
+        finally:
+            conn.close()
+
+    lint_report = run_lint(cfg)
+    agents_status = {a.name: a.plan_install().status for a in build_adapters()}
+    payload = {
+        "version": __version__,
+        "data_dir": str(cfg.data_dir),
+        "db_path": str(cfg.db_path),
+        "db_size_mb": db_size_mb,
+        "counts": counts,
+        "last_sync": last_sync,
+        "trusted_projects": len(trusted_projs),
+        "current_repo": git_ctx[2] if git_ctx else None,
+        "current_repo_trusted": cur_trusted,
+        "lint_healthy": lint_report["is_healthy"],
+        "lint_issues": lint_report["issue_count"],
+        "agents": agents_status,
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    print(f"rotless v{__version__} | data={cfg.data_dir} | db={db_size_mb:.2f} MB")
+    print(f"  memories : {counts['memory']} (last_sync={last_sync['memory']})")
+    print(f"  sessions : {counts['session']} (last_sync={last_sync['session']})")
+    print(f"  trusted  : {len(trusted_projs)} repo(s)")
+    if git_ctx:
+        print(f"  cwd repo : {git_ctx[2]} (trusted={cur_trusted})")
+    print(f"  lint     : healthy={lint_report['is_healthy']} (issues={lint_report['issue_count']})")
+    agent_line = ", ".join(f"{k}={v}" for k, v in agents_status.items())
+    print(f"  agents   : {agent_line}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    epilog = (
+        "Command groups:\n"
+        "  Core:             init, review, add (create), search, handoff, status (stats)\n"
+        "  Hygiene & Trust:  lint, supersede, trust, untrust, show (get), ls (list), rm (delete)\n"
+        "  Hook & Indexing:  warmup, sync"
+    )
+    p = argparse.ArgumentParser(
+        prog="rotless",
+        description="Zero-key, anti-rot local memory and cross-agent handoff CLI.",
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument("--version", action="version", version=f"rotless {__version__}")
+    p.add_argument("--home", default="", help="Override ROTLESS_HOME directory.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    # Core
+    s_init = sub.add_parser("init", help="Initialize rotless and install Tier 1 agent hooks/skills.")
+    s_init.add_argument("--agents", default="", help="Comma-separated agent list (claude,codex,antigravity,cursor).")
+    s_init.add_argument("--bin-path", default=None, help="Explicit rotless executable path for generated hooks.")
+    s_init.add_argument("--dry-run", action="store_true")
+    s_init.add_argument("--uninstall", action="store_true")
+    s_init.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt.")
+    s_init.add_argument("--no-scan", action="store_true", help="Skip Day-0 local session discovery scan.")
+    s_init.add_argument("--json", action="store_true")
+    s_init.set_defaults(func=_cmd_init)
+
+    s_rev = sub.add_parser("review", help="30-second memory inbox over recent agent sessions.")
+    s_rev.add_argument("--days", type=int, default=None)
+    s_rev.add_argument("-l", "--limit", type=int, default=None)
+    s_rev.add_argument("--no-sync", action="store_true")
+    s_rev.add_argument("--json", action="store_true")
+    s_rev.set_defaults(func=_cmd_review)
+
+    s_add = sub.add_parser("add", aliases=["create"], help="Add a verified memory card to global or --local vault.")
+    s_add.add_argument("content", help="Markdown content or '-' for stdin.")
+    s_add.add_argument("--tags", default="")
+    s_add.add_argument("--title", default="")
+    s_add.add_argument("--type", default="learning")
+    s_add.add_argument("--local", action="store_true", help="Write into <repo>/.rotless/memories/ (fail-closed).")
+    s_add.add_argument("--allow-redacted", action="store_true", help="Redact secrets instead of failing with --local.")
+    s_add.add_argument("--no-project-tag", action="store_true")
+    s_add.add_argument("--source-session", default="")
+    s_add.add_argument("--source-ref", default="")
+    s_add.add_argument("--stale-after", default="")
+    s_add.add_argument("--verified", action="store_true")
+    s_add.add_argument("--force", action="store_true", help="Bypass pre-create duplicate guard.")
+    s_add.add_argument("--json", action="store_true")
+    s_add.set_defaults(func=_cmd_add)
+
+    s_search = sub.add_parser("search", help="Search memories and sessions via local FTS5 + anti-rot demotion.")
+    s_search.add_argument("query_pos", nargs="?", default="", help="Search query string.")
+    s_search.add_argument("-q", "--query", default="", help="Alias for positional search query.")
+    s_search.add_argument("--scope", choices=["memory", "session", "all"], default="all")
+    s_search.add_argument("--tags", default="")
+    s_search.add_argument("-l", "--limit", type=int, default=10)
+    s_search.add_argument("--expand", action="store_true")
+    s_search.add_argument("--no-sync", action="store_true")
+    s_search.add_argument("--raw-output", action="store_true")
+    s_search.add_argument("--json", action="store_true")
+    s_search.set_defaults(func=_cmd_search)
+
+    s_ho = sub.add_parser("handoff", help="Read-only cross-agent session list, search, and show.")
+    ho_sub = s_ho.add_subparsers(dest="handoff_cmd", required=True)
+    ho_src_choices = ["all", "hermes", "antigravity", "antigravity-cli", "claude-code", "openclaw", "opencode", "codex"]
+
+    ho_list = ho_sub.add_parser("list", help="List recent sessions across coding agents.")
+    ho_list.add_argument("--source", choices=ho_src_choices, default="all")
+    ho_list.add_argument("-l", "--limit", type=int, default=20)
+    ho_list.add_argument("--json", action="store_true")
+
+    ho_search = ho_sub.add_parser("search", help="Search sessions by keyword.")
+    ho_search.add_argument("query")
+    ho_search.add_argument("--source", choices=ho_src_choices, default="all")
+    ho_search.add_argument("-l", "--limit", type=int, default=20)
+    ho_search.add_argument("--json", action="store_true")
+
+    ho_show = ho_sub.add_parser("show", help="Render a session summary or turn range.")
+    ho_show.add_argument("session_id")
+    ho_show.add_argument("--source", choices=ho_src_choices, default="all")
+    ho_show.add_argument("--mode", choices=["auto", "full", "summary"], default="auto")
+    ho_show.add_argument("--tail", type=int, default=8)
+    ho_show.add_argument("--range", default="")
+    ho_show.add_argument("--max-chars", type=int, default=12000)
+    ho_show.add_argument("--include-tools", action="store_true")
+    ho_show.add_argument("--raw", action="store_true", help="Disable secret redaction in output.")
+    ho_show.add_argument("--json", action="store_true")
+    s_ho.set_defaults(func=_cmd_handoff)
+
+    s_status = sub.add_parser("status", aliases=["stats"], help="Show vault, trust, lint, and agent integration status.")
+    s_status.add_argument("--json", action="store_true")
+    s_status.set_defaults(func=_cmd_status)
+
+    # Hygiene & Trust
+    s_lint = sub.add_parser("lint", help="Audit staleness, broken links, Unicode security, and permissions.")
+    s_lint.add_argument("--local", action="store_true", help="Audit only current repository .rotless/memories/.")
+    s_lint.add_argument("--no-sync", action="store_true")
+    s_lint.add_argument("--json", action="store_true")
+    s_lint.set_defaults(func=_cmd_lint)
+
+    s_sup = sub.add_parser("supersede", help="Mark an older card superseded by an existing ID or new content.")
+    s_sup.add_argument("old_id")
+    s_sup.add_argument("new_content", nargs="?", default=None, help="Optional inline replacement text (or '-').")
+    s_sup.add_argument("--by", default="", help="Existing replacement card id/prefix.")
+    s_sup.add_argument("--tags", default="")
+    s_sup.add_argument("--title", default="")
+    s_sup.add_argument("--apply", action="store_true", help="Apply atomic CAS update (default is dry-run diff).")
+    s_sup.add_argument("--json", action="store_true")
+    s_sup.set_defaults(func=_cmd_supersede)
+
+    s_trust = sub.add_parser("trust", help="Explicitly trust a repository's .rotless/memories/ directory.")
+    s_trust.add_argument("path", nargs="?", default="")
+    s_trust.add_argument("--list", action="store_true")
+    s_trust.add_argument("--json", action="store_true")
+    s_trust.set_defaults(func=_cmd_trust)
+
+    s_untrust = sub.add_parser("untrust", help="Revoke trust for a repository's .rotless/memories/ directory.")
+    s_untrust.add_argument("path", nargs="?", default="")
+    s_untrust.add_argument("--json", action="store_true")
+    s_untrust.set_defaults(func=_cmd_untrust)
+
+    s_show = sub.add_parser("show", aliases=["get"], help="Print full card or session document by ID or prefix.")
+    s_show.add_argument("id")
+    s_show.set_defaults(func=_cmd_show)
+
+    s_ls = sub.add_parser("ls", aliases=["list"], help="List indexed memories or sessions by scope/tags.")
+    s_ls.add_argument("--scope", choices=["memory", "session", "all"], default="memory")
+    s_ls.add_argument("--tags", default="")
+    s_ls.add_argument("-l", "--limit", type=int, default=20)
+    s_ls.add_argument("--json", action="store_true")
+    s_ls.set_defaults(func=_cmd_ls)
+
+    s_rm = sub.add_parser("rm", aliases=["delete"], help="Delete a memory card and clean its SQLite index rows.")
+    s_rm.add_argument("id")
+    s_rm.set_defaults(func=_cmd_rm)
+
+    # Agent Hook & Indexing
+    s_warm = sub.add_parser("warmup", help="Fast-path SessionStart context warmup (hook & human preview).")
+    s_warm.add_argument("--cwd", default=None)
+    s_warm.add_argument("--budget", type=int, default=None)
+    s_warm.add_argument("--format", choices=["text", "claude-hook", "codex-hook", "agy-hook"], default="text")
+    s_warm.add_argument("--explain", action="store_true")
+    s_warm.set_defaults(func=_cmd_warmup)
+
+    s_sync = sub.add_parser("sync", help="Incrementally index global/trusted memories and sessions.")
+    s_sync.add_argument("--scope", choices=["memory", "session", "all"], default="all")
+    s_sync.add_argument("--dry-run", action="store_true")
+    s_sync.add_argument("--force", action="store_true")
+    s_sync.add_argument("--json", action="store_true")
+    s_sync.set_defaults(func=_cmd_sync)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))

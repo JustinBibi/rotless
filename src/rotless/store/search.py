@@ -1,0 +1,351 @@
+"""Document CRUD, FTS5 BM25 search, anti-rot demotion, and worktree deduplication."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from typing import Any
+
+from ..models import DocSpec
+from ..text_utils import build_fts_query, is_stale, normalize_tags, tokenize_for_fts
+
+DEMOTED_STATUSES = frozenset({"deprecated", "superseded", "archived"})
+DEMOTED_WEIGHT = 0.4
+
+
+def get_existing_doc_hashes(conn: sqlite3.Connection, scope: str) -> dict[str, tuple[str, float]]:
+    """Return map of doc_id -> (content_hash, mtime) for a given scope."""
+    rows = conn.execute(
+        "SELECT doc_id, content_hash, mtime FROM documents WHERE scope = ?",
+        (scope,),
+    ).fetchall()
+    return {str(r["doc_id"]): (str(r["content_hash"]), float(r["mtime"])) for r in rows}
+
+
+def delete_document(conn: sqlite3.Connection, doc_id: str) -> None:
+    """Delete a document; FK cascade + trigger remove chunks and FTS5 rows."""
+    conn.execute("DELETE FROM documents WHERE doc_id = ?", (doc_id,))
+
+
+def upsert_document(conn: sqlite3.Connection, doc: DocSpec) -> None:
+    """Insert or update a document via ON CONFLICT DO UPDATE and rebuild its FTS5 chunks."""
+    conn.execute("DELETE FROM chunks WHERE doc_id = ?", (doc.doc_id,))
+    tags_json = json.dumps(normalize_tags(doc.tags), ensure_ascii=False)
+    conn.execute(
+        """
+        INSERT INTO documents(
+            doc_id, card_id, scope, origin, project_root, repo_key,
+            source, title, path, tags, source_session, source_ref,
+            mtime, content_hash, updated_at, status, superseded_by, stale_after, verified_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(doc_id) DO UPDATE SET
+            card_id=excluded.card_id,
+            scope=excluded.scope,
+            origin=excluded.origin,
+            project_root=excluded.project_root,
+            repo_key=excluded.repo_key,
+            source=excluded.source,
+            title=excluded.title,
+            path=excluded.path,
+            tags=excluded.tags,
+            source_session=excluded.source_session,
+            source_ref=excluded.source_ref,
+            mtime=excluded.mtime,
+            content_hash=excluded.content_hash,
+            updated_at=excluded.updated_at,
+            status=excluded.status,
+            superseded_by=excluded.superseded_by,
+            stale_after=excluded.stale_after,
+            verified_at=excluded.verified_at
+        """,
+        (
+            doc.doc_id,
+            doc.card_id,
+            doc.scope,
+            doc.origin,
+            doc.project_root,
+            doc.repo_key,
+            doc.source,
+            doc.title,
+            doc.path,
+            tags_json,
+            doc.source_session,
+            doc.source_ref,
+            doc.mtime,
+            doc.content_hash,
+            doc.updated_at,
+            doc.status or "stable",
+            doc.superseded_by or "",
+            doc.stale_after or "",
+            doc.verified_at or "",
+        ),
+    )
+
+    fts_tags = tokenize_for_fts(" ".join(doc.tags))
+    fts_title = tokenize_for_fts(doc.title)
+    for ch in doc.chunks:
+        cur = conn.execute(
+            """
+            INSERT INTO chunks(doc_id, scope, chunk_idx, turn_start, turn_end, timestamp, raw_text, text_hash)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (doc.doc_id, doc.scope, ch.chunk_idx, ch.turn_start, ch.turn_end, ch.timestamp, ch.raw_text, ch.text_hash),
+        )
+        conn.execute(
+            "INSERT INTO chunks_fts(rowid, fts_text, tags, title) VALUES (?, ?, ?, ?)",
+            (cur.lastrowid, tokenize_for_fts(ch.raw_text), fts_tags, fts_title),
+        )
+
+
+def _tags_match(doc_tags_json: str, required_tags: list[str]) -> bool:
+    if not required_tags:
+        return True
+    try:
+        doc_tags = {str(t).lower() for t in json.loads(doc_tags_json)}
+    except ValueError:
+        doc_tags = set()
+    return all(req.lower() in doc_tags for req in required_tags)
+
+
+def _build_hit(doc_row: sqlite3.Row, chunk_row: sqlite3.Row | None, score: float, match_type: str) -> dict[str, Any]:
+    try:
+        tags_list = json.loads(doc_row["tags"])
+    except ValueError:
+        tags_list = []
+    stale_after = str(doc_row["stale_after"] or "")
+    return {
+        "doc_id": doc_row["doc_id"],
+        "card_id": doc_row["card_id"],
+        "scope": doc_row["scope"],
+        "origin": doc_row["origin"],
+        "project_root": doc_row["project_root"],
+        "repo_key": doc_row["repo_key"],
+        "source": doc_row["source"],
+        "title": doc_row["title"],
+        "path": doc_row["path"],
+        "tags": tags_list,
+        "source_session": doc_row["source_session"],
+        "source_ref": doc_row["source_ref"],
+        "updated_at": doc_row["updated_at"],
+        "status": str(doc_row["status"] or "stable"),
+        "superseded_by": str(doc_row["superseded_by"] or ""),
+        "stale_after": stale_after,
+        "verified_at": str(doc_row["verified_at"] or ""),
+        "is_stale": is_stale(stale_after),
+        "chunk_id": chunk_row["chunk_id"] if chunk_row else None,
+        "chunk_idx": chunk_row["chunk_idx"] if chunk_row and "chunk_idx" in chunk_row.keys() else 0,
+        "turn_start": chunk_row["turn_start"] if chunk_row else None,
+        "turn_end": chunk_row["turn_end"] if chunk_row else None,
+        "timestamp": chunk_row["timestamp"] if chunk_row else "",
+        "text": chunk_row["raw_text"] if chunk_row else "",
+        "score": round(score, 6),
+        "match_type": match_type,
+    }
+
+
+def _dedupe_worktree_hits(hits: list[dict[str, Any]], current_repo_key: str, limit: int) -> list[dict[str, Any]]:
+    """Deduplicate identical card_id entries across git worktrees, preferring current repo."""
+    best_by_card: dict[str, dict[str, Any]] = {}
+    ordered: list[dict[str, Any]] = []
+    for hit in hits:
+        cid = str(hit.get("card_id") or "")
+        if not cid:
+            ordered.append(hit)
+            continue
+        prev = best_by_card.get(cid)
+        if prev is None:
+            best_by_card[cid] = hit
+            ordered.append(hit)
+            continue
+        hit_local = bool(current_repo_key and hit.get("repo_key") == current_repo_key)
+        prev_local = bool(current_repo_key and prev.get("repo_key") == current_repo_key)
+        if hit_local and not prev_local:
+            idx = ordered.index(prev)
+            ordered[idx] = hit
+            best_by_card[cid] = hit
+    return ordered[:limit]
+
+
+def search_fts(
+    conn: sqlite3.Connection,
+    query: str,
+    scope: str = "all",
+    tags: list[str] | None = None,
+    limit: int = 10,
+    current_repo_key: str = "",
+) -> list[dict[str, Any]]:
+    """Run FTS5 BM25 search with anti-rot demotion and worktree deduplication."""
+    match_expr = build_fts_query(query)
+    if not match_expr:
+        return []
+    req_tags = tags or []
+    cand_limit = max(limit * 5, 40)
+
+    if scope != "all":
+        rows = conn.execute(
+            """
+            SELECT f.rowid AS chunk_id, bm25(chunks_fts, 1.0, 1.5, 2.0) AS rank_score,
+                   c.chunk_idx, c.turn_start, c.turn_end, c.timestamp, c.raw_text,
+                   d.*
+            FROM chunks_fts f
+            JOIN chunks c ON c.chunk_id = f.rowid
+            JOIN documents d ON d.doc_id = c.doc_id
+            WHERE chunks_fts MATCH ? AND d.scope = ?
+            ORDER BY rank_score ASC
+            LIMIT ?
+            """,
+            (match_expr, scope, cand_limit),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT f.rowid AS chunk_id, bm25(chunks_fts, 1.0, 1.5, 2.0) AS rank_score,
+                   c.chunk_idx, c.turn_start, c.turn_end, c.timestamp, c.raw_text,
+                   d.*
+            FROM chunks_fts f
+            JOIN chunks c ON c.chunk_id = f.rowid
+            JOIN documents d ON d.doc_id = c.doc_id
+            WHERE chunks_fts MATCH ?
+            ORDER BY rank_score ASC
+            LIMIT ?
+            """,
+            (match_expr, cand_limit),
+        ).fetchall()
+
+    scored: list[tuple[float, dict[str, Any]]] = []
+    for row in rows:
+        if not _tags_match(row["tags"], req_tags):
+            continue
+        status = str(row["status"] or "stable").lower()
+        stale_flag = is_stale(row["stale_after"])
+        mult = DEMOTED_WEIGHT if (status in DEMOTED_STATUSES or stale_flag) else 1.0
+        score = max(0.0, -float(row["rank_score"])) * mult
+        scored.append((score, _build_hit(row, row, score=score, match_type="fts")))
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return _dedupe_worktree_hits([item[1] for item in scored], current_repo_key, limit)
+
+
+def search_by_tags(
+    conn: sqlite3.Connection,
+    scope: str = "all",
+    tags: list[str] | None = None,
+    limit: int = 10,
+    current_repo_key: str = "",
+) -> list[dict[str, Any]]:
+    """Return documents matching all required tags, ordered by updated_at DESC."""
+    req_tags = tags or []
+    if scope != "all":
+        docs = conn.execute(
+            "SELECT * FROM documents WHERE scope = ? ORDER BY updated_at DESC",
+            (scope,),
+        ).fetchall()
+    else:
+        docs = conn.execute("SELECT * FROM documents ORDER BY updated_at DESC").fetchall()
+
+    results: list[dict[str, Any]] = []
+    for doc in docs:
+        if not _tags_match(doc["tags"], req_tags):
+            continue
+        first_chunk = conn.execute(
+            "SELECT chunk_id, chunk_idx, raw_text, turn_start, turn_end, timestamp FROM chunks "
+            "WHERE doc_id = ? ORDER BY chunk_idx ASC LIMIT 1",
+            (doc["doc_id"],),
+        ).fetchone()
+        results.append(_build_hit(doc, first_chunk, score=1.0, match_type="tag"))
+        if len(results) >= limit * 2:
+            break
+    return _dedupe_worktree_hits(results, current_repo_key, limit)
+
+
+def resolve_document(conn: sqlite3.Connection, target: str) -> sqlite3.Row | None:
+    """Resolve a document by exact doc_id, card_id, mem:global prefix, or unique substring."""
+    clean = (target or "").strip()
+    if not clean:
+        return None
+    for sql, param in (
+        ("SELECT * FROM documents WHERE doc_id = ?", clean),
+        ("SELECT * FROM documents WHERE card_id = ?", clean),
+        ("SELECT * FROM documents WHERE doc_id = ?", f"mem:global:{clean}"),
+    ):
+        row = conn.execute(sql, (param,)).fetchone()
+        if row is not None:
+            return row
+    rows = conn.execute(
+        "SELECT * FROM documents WHERE doc_id LIKE ? OR card_id LIKE ? LIMIT 5",
+        (f"%{clean}%", f"%{clean}%"),
+    ).fetchall()
+    return rows[0] if len(rows) == 1 else None
+
+
+def _title_tokens(text: str) -> set[str]:
+    return {tok for tok in tokenize_for_fts(text).split() if len(tok) >= 2 or not tok.isascii()}
+
+
+def _jaccard(a: set[str], b: set[str]) -> float:
+    if not a or not b:
+        return 0.0
+    union = len(a | b)
+    return len(a & b) / union if union else 0.0
+
+
+def find_similar_memories(
+    conn: sqlite3.Connection,
+    title: str,
+    content: str = "",
+    limit: int = 5,
+) -> dict[str, Any]:
+    """Check active memories for exact or probable duplicates before adding a new card."""
+    norm_title = " ".join(title.strip().lower().split())
+    cand_tokens = _title_tokens(title)
+    rows = conn.execute(
+        "SELECT doc_id, card_id, title, tags, status FROM documents WHERE scope = 'memory'"
+    ).fetchall()
+
+    fts_hits = search_fts(conn, f"{title} {content[:240]}".strip(), scope="memory", limit=10)
+    fts_doc_scores: dict[str, float] = {}
+    for hit in fts_hits:
+        did = str(hit["doc_id"])
+        sc = float(hit["score"])
+        if sc > fts_doc_scores.get(did, 0.0):
+            fts_doc_scores[did] = sc
+
+    matches: list[dict[str, Any]] = []
+    for row in rows:
+        if str(row["status"] or "stable").lower() in DEMOTED_STATUSES:
+            continue
+        other_title = str(row["title"] or "")
+        other_norm = " ".join(other_title.strip().lower().split())
+        sim = 1.0 if (norm_title and norm_title == other_norm) else _jaccard(cand_tokens, _title_tokens(other_title))
+        bm25 = fts_doc_scores.get(row["doc_id"], 0.0)
+        if sim >= 0.75:
+            tier, reason = "exists", f"title match/overlap ({sim:.2f})"
+        elif sim >= 0.45:
+            tier, reason = "probable", f"partial title overlap ({sim:.2f})"
+        else:
+            continue
+        matches.append(
+            {
+                "doc_id": row["doc_id"],
+                "card_id": row["card_id"],
+                "title": other_title,
+                "similarity": round(sim, 3),
+                "bm25": round(bm25, 3),
+                "tier": tier,
+                "reason": reason,
+            }
+        )
+
+    matches.sort(key=lambda m: (m["tier"] == "exists", m["similarity"], m["bm25"]), reverse=True)
+    safety = matches[0]["tier"] if matches else "clear"
+    return {"create_safety": safety, "matches": matches[:limit]}
+
+
+def expand_doc_context(conn: sqlite3.Connection, doc_id: str, chunk_idx: int) -> str:
+    """Return adjacent chunks stitched together for expanded display."""
+    rows = conn.execute(
+        "SELECT chunk_idx, raw_text FROM chunks WHERE doc_id = ? AND chunk_idx BETWEEN ? AND ? ORDER BY chunk_idx ASC",
+        (doc_id, max(0, chunk_idx - 1), chunk_idx + 1),
+    ).fetchall()
+    return "\n...\n".join(str(r["raw_text"]) for r in rows)

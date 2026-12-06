@@ -1,0 +1,11 @@
+---
+description: Local-first anti-rot memory workflow via rotless CLI
+alwaysApply: true
+---
+
+# Project Memory (`rotless`)
+
+- Recall existing pitfalls and architecture decisions before making changes: `rotless search "<topic>"`
+- Record verified project lessons (never commit secrets or local paths): `rotless add "<lesson>" --tags "<tags>" --local --verified`
+- Replace outdated cards rather than duplicating: `rotless supersede <old_id> "<new truth>" --apply`
+- Resume context from Claude Code, Codex, or Antigravity sessions: `rotless handoff list`

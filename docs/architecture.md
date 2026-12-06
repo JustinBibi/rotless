@@ -1,0 +1,32 @@
+# Architecture
+
+## Layered Source of Truth
+
+`rotless` separates **human-editable Markdown truth** from a **single disposable SQLite projection**:
+
+1. **Global Vault**: `$XDG_DATA_HOME/rotless/memories/*.md` (default `~/.local/share/rotless/memories/`).
+2. **Trusted Project Overlays**: `<repo>/.rotless/memories/*.md`, committed to Git for team sharing. Untrusted overlays are ignored by `warmup` and `sync` until explicitly authorized with `rotless trust`.
+3. **Single SQLite Index**: `$XDG_DATA_HOME/rotless/index.sqlite` (`0600`), storing FTS5 tokens, chunk metadata, `registered_projects`, `review_state`, and `sync_meta`. It can be deleted and rebuilt anytime via `rotless sync --force`.
+
+## Unidirectional Module DAG
+
+```text
+Layer 4 (Entrypoints):  cli.py (lazy subcommand imports), integrations/*
+Layer 3 (Use-Cases):    warmup.py, sync.py, review.py, lint.py, handoff.py, vault.py
+Layer 2 (Adapters):     store/ (conn, schema, search, state), sessions/*, sources.py, trace_audit.py
+Layer 1 (Pure Core):    models.py, config.py, fs_atomic.py, text_utils.py
+```
+
+## Concurrency & Warmup Freshness
+
+- **`connect_ro(busy_timeout_ms=50)`**: Used by `warmup` and read commands via `file:...?mode=ro` URI + `PRAGMA query_only = ON`. Never switches WAL mode or executes DDL.
+- **`connect_rw(busy_timeout_ms=5000)`**: Used by `vault`, `sync`, `trust`, and `review`. Pre-creates DB files with `0600` and applies migrations atomically via `PRAGMA user_version`.
+- **Direct Disk Read for Trusted Overlays**: `warmup` reads `<repo>/.rotless/memories/*.md` directly from disk (bounded to `200` files / `64KB` each) so `git pull`, `git checkout`, and `git worktree` switches take effect immediately without requiring a manual `rotless sync`.
+- **FTS5 Consistency**: `chunks_fts.rowid` mirrors `chunks.chunk_id`, and an `AFTER DELETE ON chunks` SQLite trigger guarantees zero orphaned FTS5 entries.
+
+## Anti-Rot Lifecycle
+
+1. **Pre-create duplicate guard** warns when active card titles overlap above threshold.
+2. **`supersede`** atomically updates old cards with SHA-256 CAS (`status: superseded`, `superseded_by: <id>`), demoting them (`0.4x`) in search and excluding them from `warmup`.
+3. **`stale_after`** marks time-bound notes expired on/after the configured UTC date.
+4. **`rotless lint`** exits `1` on stale cards, broken `superseded_by` links, invisible Unicode characters, or loose file permissions.
