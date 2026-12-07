@@ -54,6 +54,16 @@ def load_template(name: str) -> str:
     return tpl_path.read_text(encoding="utf-8")
 
 
+def is_template_current(target: Path, template_name: str) -> bool:
+    """Return True if target exists as a regular file matching the bundled template."""
+    if target.is_symlink() or not target.is_file():
+        return False
+    try:
+        return target.read_text(encoding="utf-8") == load_template(template_name)
+    except OSError:
+        return False
+
+
 def make_private_backup(target: Path) -> Path | None:
     """Create a 0600 backup copy next to target before mutation."""
     if not target.exists() or target.is_symlink():

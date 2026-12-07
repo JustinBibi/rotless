@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0 (2026-12-07)
+
+- **Lint Security & CI Annotations**: `rotless lint` now audits all cards for unredacted `leaked_secrets` and project cards for `workstation_paths` (never auto-redacted by `--fix`), checks code anchors for drift (on project cards and global cards tagged `project:<repo>` for the active repo), warns when active `pinned` cards exceed `max_pinned_warning` (`5`), and supports `--format github` (`::error` / `::warning` annotations).
+- **Agent Review Closure & Smart Supersede**: Added `rotless review --mark <hash> --action approved|ignored|superseded`, `--from-candidate <hash>` on `add` and `supersede`, `--source` and `--project` session filters on `review`, and automatic similar-card suggestions during interactive `[s]upersede`.
+- **In-Place Edit & Archive Lifecycle**: Added `rotless edit <id>` (dual-mode `$EDITOR` or non-interactive field flags with CAS, fail-closed project security checks, and explicit `verified_at` policy) and `rotless archive <id> [--unarchive]`.
+- **Code-Anchor Drift Detection**: Added zero-dependency `anchors` (`path[::symbol]`, AST-verified for `.py`, word-boundary regex for other languages) with symlink/traversal confinement in `src/rotless/anchors.py`.
+- **Context-Aware Warmup Scoring & Schema v2**: Upgraded SQLite `SCHEMA_VERSION` to `2` (`anchors`, `priority` with backward-compatible `connect_ro` fallback and `migrate_schema`) and added deterministic `warmup` ranking (`priority`, card type, `cwd`/anchor relevance, fast path-drift `[anchor drifted]` badge, recency decay, and optional `--git-diff` / `[warmup].git_diff_boost` restricted to trusted repositories).
+- **Idempotent Template Refresh on `init`**: `rotless init` now detects and updates outdated bundled `SKILL.md` and `cursor_rule.mdc` templates in-place without rewriting existing agent hooks.
+
 ## 0.2.1 (2026-12-06)
 
 - **Lint & Verify Deadlock Fix**: `rotless lint` now skips `stale_notes` and `stale_verifications` checks on `superseded`/`deprecated`/`archived` cards so superseded verified cards no longer cause an unresolvable lint failure.

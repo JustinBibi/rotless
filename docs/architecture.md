@@ -14,7 +14,7 @@
 Layer 4 (Entrypoints):  cli.py (lazy subcommand imports), integrations/*
 Layer 3 (Use-Cases):    warmup.py, sync.py, review.py, lint.py, handoff.py, vault.py
 Layer 2 (Adapters):     store/ (conn, schema, search, state), sessions/*, sources.py, trace_audit.py
-Layer 1 (Pure Core):    models.py, config.py, fs_atomic.py, text_utils.py
+Layer 1 (Pure Core):    models.py, config.py, fs_atomic.py, text_utils.py, anchors.py
 ```
 
 ## Concurrency & Warmup Freshness
@@ -28,7 +28,9 @@ Layer 1 (Pure Core):    models.py, config.py, fs_atomic.py, text_utils.py
 
 1. **Pre-create duplicate guard** warns when active card titles overlap above threshold.
 2. **`verify`** refreshes `verified_at` via SHA-256 CAS while refusing to silently clear expired `stale_after` bounds without explicit `--stale-after`, `--extend`, or `--clear-stale`.
-3. **`supersede`** atomically updates old cards with SHA-256 CAS (`status: superseded`, `superseded_by: <id>`), demoting them (`0.4x`) in search and excluding them from `warmup`.
-4. **`promote`** safely graduates personal global cards into `<repo>/.rotless/memories/` (fail-closed against secrets/workstation paths, dry-run by default).
-5. **`stale_after`** marks time-bound notes expired on/after the configured UTC date.
-6. **`rotless lint`** exits `1` on stale cards, broken `superseded_by` links, invisible Unicode characters, or loose file permissions; `--fix --apply` deterministically repairs permissions, invisible Unicode, and valid-target status mismatches.
+3. **`edit` & `archive`** support CAS-safe updates and clean archival (`archived` cards are excluded from `warmup`, demoted in `search`, and skipped by staleness checks).
+4. **`supersede`** atomically updates old cards with SHA-256 CAS (`status: superseded`, `superseded_by: <id>`), demoting them (`0.4x`) in search and excluding them from `warmup`.
+5. **`promote`** safely graduates personal global cards into `<repo>/.rotless/memories/` (fail-closed against secrets/workstation paths, dry-run by default).
+6. **`anchors` & `priority`** attach repo-relative `path[::symbol]` code anchors (AST-verified for `.py`, word-boundary regex for other languages) and `pinned`/`high`/`normal`/`low` weights to cards.
+7. **`stale_after`** marks time-bound notes expired on/after the configured UTC date.
+8. **`rotless lint`** exits `1` on stale cards, drifted code anchors, leaked secrets, workstation paths in project cards, broken `superseded_by` links, invisible Unicode characters, or loose file permissions; emits `--format github` annotations for PR CI and warns when active `pinned` cards exceed `[lint].max_pinned_warning`.

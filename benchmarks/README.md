@@ -17,4 +17,4 @@ python3 benchmarks/bench_warmup.py --seed 42 --scale 1000
 ## Honest Limitations
 
 - **Python startup floor**: Because `rotless` is pure Python 3.11+ with zero native extensions, end-to-end CLI invocations include ~25–55ms of Python interpreter startup overhead compared to compiled Rust/Go binaries.
-- **Lexical FTS5 default**: v0.1 intentionally omits remote embeddings so zero bytes leave your machine. Exact/stemmed lexical matching and CJK bigrams work offline, while pure synonym recall without shared keywords requires explicit tags or phrasing.
+- **Lexical FTS5 default**: `rotless` intentionally omits remote embeddings so zero bytes leave your machine. Exact/stemmed lexical matching and CJK bigrams work offline, while pure synonym recall without shared keywords requires explicit tags or phrasing.

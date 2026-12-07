@@ -26,6 +26,7 @@ enabled = true
 max_chars = 2500
 max_cards = 8
 include_global_fallback = true   # Only cards explicitly tagged "global"
+git_diff_boost = false
 
 [review]
 default_days = 14
@@ -33,14 +34,15 @@ max_items = 5
 
 [lint]
 duplicate_threshold = 0.65
+max_pinned_warning = 5
 """
 
 _KNOWN_TOP_KEYS = frozenset({"config_version", "storage", "warmup", "review", "lint"})
 _KNOWN_SECTION_KEYS: dict[str, frozenset[str]] = {
     "storage": frozenset({"data_dir", "session_ttl_days", "chunk_chars", "chunk_overlap"}),
-    "warmup": frozenset({"enabled", "max_chars", "max_cards", "include_global_fallback"}),
+    "warmup": frozenset({"enabled", "max_chars", "max_cards", "include_global_fallback", "git_diff_boost"}),
     "review": frozenset({"default_days", "max_items"}),
-    "lint": frozenset({"duplicate_threshold"}),
+    "lint": frozenset({"duplicate_threshold", "max_pinned_warning"}),
 }
 
 
@@ -62,6 +64,7 @@ class WarmupConfig:
     max_chars: int = 2500
     max_cards: int = 8
     include_global_fallback: bool = True
+    git_diff_boost: bool = False
 
 
 @dataclass(frozen=True)
@@ -77,6 +80,7 @@ class LintConfig:
     """Anti-rot health linter thresholds."""
 
     duplicate_threshold: float = 0.65
+    max_pinned_warning: int = 5
 
 
 @dataclass(frozen=True)
@@ -216,6 +220,7 @@ def load_config(home_override: str | Path | None = None, *, quiet: bool = False)
         max_chars=_as_int(w_raw.get("max_chars"), 2500, minimum=200),
         max_cards=_as_int(w_raw.get("max_cards"), 8, minimum=1),
         include_global_fallback=bool(w_raw.get("include_global_fallback", True)),
+        git_diff_boost=bool(w_raw.get("git_diff_boost", False)),
     )
     review = ReviewConfig(
         default_days=_as_int(r_raw.get("default_days"), 14, minimum=1),
@@ -223,6 +228,7 @@ def load_config(home_override: str | Path | None = None, *, quiet: bool = False)
     )
     lint_cfg = LintConfig(
         duplicate_threshold=_as_float(l_raw.get("duplicate_threshold"), 0.65, minimum=0.1, maximum=1.0),
+        max_pinned_warning=_as_int(l_raw.get("max_pinned_warning"), 5, minimum=1),
     )
     return RotlessConfig(
         config_version=_as_int(raw.get("config_version"), CONFIG_VERSION, minimum=1),

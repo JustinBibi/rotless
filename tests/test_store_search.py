@@ -6,7 +6,7 @@ from pathlib import Path
 
 from rotless.fs_atomic import find_git_context, sha256_text
 from rotless.models import ChunkSpec, DocSpec
-from rotless.store import connect_ro, connect_rw, delete_document, search_fts, upsert_document
+from rotless.store import SCHEMA_VERSION, connect_ro, connect_rw, delete_document, search_fts, upsert_document
 
 
 def _make_doc(doc_id: str, card_id: str, title: str, text: str, **overrides: str) -> DocSpec:
@@ -38,7 +38,7 @@ def test_connect_ro_returns_none_when_missing_and_blocks_writes(tmp_path: Path) 
     assert connect_ro(db_path) is None
 
     rw = connect_rw(db_path)
-    assert rw.execute("PRAGMA user_version").fetchone()[0] == 1
+    assert rw.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
     rw.close()
 
     ro = connect_ro(db_path)

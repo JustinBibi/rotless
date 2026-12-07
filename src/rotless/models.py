@@ -41,6 +41,8 @@ class DocSpec:
     superseded_by: str = ""
     stale_after: str = ""
     verified_at: str = ""
+    anchors: list[str] = field(default_factory=list)
+    priority: str = "normal"
 
 
 @dataclass(frozen=True)
@@ -113,3 +115,5 @@ class SearchHit:
     text: str
     score: float
     match_type: str
+    anchors: list[str] = field(default_factory=list)
+    priority: str = "normal"

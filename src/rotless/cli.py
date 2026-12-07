@@ -20,7 +20,13 @@ def _cmd_warmup(args: argparse.Namespace) -> int:
 
     cfg = load_config(args.home, quiet=True)
     cwd = resolve_warmup_cwd(args.cwd)
-    res = run_warmup(cfg, cwd=cwd, budget=args.budget, explain=args.explain)
+    res = run_warmup(
+        cfg,
+        cwd=cwd,
+        budget=args.budget,
+        explain=args.explain,
+        git_diff_boost=args.git_diff,
+    )
     return emit_warmup_output(res, fmt=args.format, explain=args.explain)
 
 
@@ -78,11 +84,14 @@ def _cmd_add(args: argparse.Namespace) -> int:
             tags=args.tags or "",
             title=args.title,
             card_type=args.type,
+            priority=args.priority,
+            anchors=args.anchors,
             local=args.local,
             stale_after=args.stale_after,
             verified=args.verified,
             source_session=args.source_session,
             source_ref=args.source_ref,
+            from_candidate=args.from_candidate,
             force=args.force,
             allow_redacted=args.allow_redacted,
             auto_project_tag=not args.no_project_tag,
@@ -186,6 +195,7 @@ def _cmd_search(args: argparse.Namespace) -> int:
 def _cmd_supersede(args: argparse.Namespace) -> int:
     import json
 
+    from .fs_atomic import CASConflictError
     from .vault import supersede_card
 
     cfg = load_config(args.home)
@@ -200,9 +210,10 @@ def _cmd_supersede(args: argparse.Namespace) -> int:
             new_content=new_content,
             tags=args.tags or "",
             title=args.title,
+            from_candidate=args.from_candidate,
             apply=args.apply,
         )
-    except (LookupError, ValueError, OSError) as exc:
+    except (LookupError, ValueError, OSError, CASConflictError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1 if isinstance(exc, LookupError) else 2
 
@@ -220,7 +231,7 @@ def _cmd_supersede(args: argparse.Namespace) -> int:
 def _cmd_trust(args: argparse.Namespace) -> int:
     import json
 
-    from .fs_atomic import find_git_context, safe_iter_markdown, sha256_text
+    from .fs_atomic import find_git_context, resolve_project_memories_dir, safe_iter_markdown, sha256_text
     from .store import connect_ro, connect_rw, list_registered_projects, trust_project
 
     cfg = load_config(args.home)
@@ -245,8 +256,8 @@ def _cmd_trust(args: argparse.Namespace) -> int:
         print(f"Error: {target} is not inside a git repository.", file=sys.stderr)
         return 2
     project_root, common_dir, repo_name = git_ctx
-    mem_dir = project_root / ".rotless" / "memories"
-    files = safe_iter_markdown(mem_dir, max_files=200, max_bytes=65536) if mem_dir.is_dir() else []
+    mem_dir = resolve_project_memories_dir(project_root)
+    files = safe_iter_markdown(mem_dir, max_files=200, max_bytes=65536) if mem_dir is not None else []
 
     conn = connect_rw(cfg.db_path)
     try:
@@ -303,6 +314,26 @@ def _cmd_untrust(args: argparse.Namespace) -> int:
     return 0
 
 
+def _emit_lint_structured(
+    report: dict[str, Any],
+    payload: dict[str, Any],
+    fmt: str,
+) -> int | None:
+    import json
+
+    from .lint import format_lint_github
+
+    if fmt == "json":
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0 if report["is_healthy"] else 1
+    if fmt == "github":
+        gh = format_lint_github(report)
+        if gh:
+            print(gh)
+        return 0 if report["is_healthy"] else 1
+    return None
+
+
 def _cmd_lint(args: argparse.Namespace) -> int:
     import json
 
@@ -314,6 +345,7 @@ def _cmd_lint(args: argparse.Namespace) -> int:
         print("Error: --apply requires --fix.", file=sys.stderr)
         return 2
 
+    fmt = "json" if args.json else args.format
     cfg = load_config(args.home)
     if not args.local and not args.no_sync:
         maybe_auto_sync(cfg, scope="memory", warn=_warn)
@@ -324,9 +356,8 @@ def _cmd_lint(args: argparse.Namespace) -> int:
         except (ValueError, OSError, CASConflictError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
-        if args.json:
-            print(json.dumps(res, ensure_ascii=False, indent=2))
-            return 0 if res["report"]["is_healthy"] else 1
+        if (rc := _emit_lint_structured(res["report"], res, fmt)) is not None:
+            return rc
         mode_tag = "[applied]" if res["applied"] else "[dry-run]"
         print(f"rotless lint --fix {mode_tag}: fixes={res['fix_count']}")
         for fix in res["fixes"]:
@@ -349,9 +380,8 @@ def _cmd_lint(args: argparse.Namespace) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
-    if args.json:
-        print(json.dumps(report, ensure_ascii=False, indent=2))
-        return 0 if report["is_healthy"] else 1
+    if (rc := _emit_lint_structured(report, report, fmt)) is not None:
+        return rc
 
     print(
         f"rotless lint: memories={report['total_memories']}, "
@@ -363,11 +393,15 @@ def _cmd_lint(args: argparse.Namespace) -> int:
         ("broken_supersedes", "Broken superseded_by links"),
         ("status_mismatches", "Status mismatches"),
         ("invisible_unicode", "Security: invisible Unicode detected"),
+        ("leaked_secrets", "Security: unredacted secrets detected"),
+        ("workstation_paths", "Security: workstation paths in project cards"),
+        ("drifted_anchors", "Code anchors: drifted or missing targets"),
         ("insecure_permissions", "Security: overly permissive file modes"),
         ("duplicate_candidates", "Potential duplicate memories"),
+        ("pinned_warnings", "Warnings: excessive pinned cards"),
     )
     for key, label in labels:
-        items = report[key]
+        items = report.get(key) or []
         if items:
             print(f"\n[{label}] ({len(items)})")
             for item in items:
@@ -439,16 +473,48 @@ def _cmd_promote(args: argparse.Namespace) -> int:
 
 
 def _cmd_review(args: argparse.Namespace) -> int:
-    from .review import run_review
+    import json
+
+    from .review import mark_review_candidate, run_review
 
     cfg = load_config(args.home)
-    return run_review(
-        cfg,
-        days=args.days,
-        limit=args.limit,
-        no_sync=args.no_sync,
-        as_json=args.json,
-    )
+    if args.mark:
+        if args.action is None:
+            print("Error: --mark requires --action (approved, ignored, or superseded).", file=sys.stderr)
+            return 2
+        try:
+            res = mark_review_candidate(
+                cfg,
+                args.mark,
+                args.action,
+                target_doc_id=args.target,
+            )
+        except (ValueError, OSError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(f"Marked {res['candidate_hash']} as {res['action']}")
+        return 0
+
+    if args.action is not None or args.target:
+        print("Error: --action and --target require --mark.", file=sys.stderr)
+        return 2
+
+    try:
+        return run_review(
+            cfg,
+            days=args.days,
+            limit=args.limit,
+            source=args.source,
+            project=args.project,
+            no_sync=args.no_sync,
+            as_json=args.json,
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
 
 
 def _cmd_handoff(args: argparse.Namespace) -> int:
@@ -535,6 +601,79 @@ def _cmd_rm(args: argparse.Namespace) -> int:
         return 1 if isinstance(exc, LookupError) else 2
 
 
+def _cmd_edit(args: argparse.Namespace) -> int:
+    import json
+
+    from .fs_atomic import CASConflictError
+    from .vault import edit_card
+
+    cfg = load_config(args.home)
+    content = sys.stdin.read() if args.content == "-" else args.content
+    try:
+        res = edit_card(
+            cfg,
+            args.id,
+            title=args.title,
+            content=content,
+            tags=args.tags,
+            add_tags=args.add_tag,
+            remove_tags=args.remove_tag,
+            card_type=args.type,
+            priority=args.priority,
+            anchors=args.anchors,
+            add_anchors=args.add_anchor,
+            remove_anchors=args.remove_anchor,
+            stale_after=args.stale_after,
+            clear_stale=args.clear_stale,
+            verify=args.verify,
+            allow_redacted=args.allow_redacted,
+        )
+    except (LookupError, ValueError, OSError, CASConflictError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1 if isinstance(exc, LookupError) else 2
+
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    if not res["changed"]:
+        print(f"Unchanged: {res['doc_id']}")
+        return 0
+    print(f"Edited {res['doc_id']} -> {res['path']}")
+    if res.get("needs_verify"):
+        print(
+            f"Note: verified_at kept unchanged; run 'rotless verify {res['card_id']}' to re-verify.",
+            file=sys.stderr,
+        )
+    return 0
+
+
+def _cmd_archive(args: argparse.Namespace) -> int:
+    import json
+
+    from .fs_atomic import CASConflictError
+    from .vault import archive_card
+
+    cfg = load_config(args.home)
+    try:
+        res = archive_card(cfg, args.id, unarchive=args.unarchive)
+    except (LookupError, ValueError, OSError, CASConflictError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1 if isinstance(exc, LookupError) else 2
+
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    verb = "Unarchived" if args.unarchive else "Archived"
+    suffix = " (unchanged)" if not res["changed"] else ""
+    print(f"{verb} {res['doc_id']} -> status={res['status']}{suffix}")
+    if res.get("needs_verify"):
+        print(
+            f"Note: verified_at kept unchanged; run 'rotless verify {res['card_id']}' to re-verify.",
+            file=sys.stderr,
+        )
+    return 0
+
+
 def _cmd_status(args: argparse.Namespace) -> int:
     import json
 
@@ -595,11 +734,14 @@ def _cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+_PRIORITY_CHOICES = ("pinned", "high", "normal", "low")
+
+
 def build_parser() -> argparse.ArgumentParser:
     epilog = (
         "Command groups:\n"
         "  Core:             init, review, add (create), search, handoff, status (stats)\n"
-        "  Hygiene & Trust:  lint, verify, supersede, promote, trust, untrust, show (get), ls (list), rm (delete)\n"
+        "  Hygiene & Trust:  lint, verify, edit, archive, supersede, promote, trust, untrust, show (get), ls (list), rm (delete)\n"
         "  Hook & Indexing:  warmup, sync"
     )
     p = argparse.ArgumentParser(
@@ -626,6 +768,22 @@ def build_parser() -> argparse.ArgumentParser:
     s_rev = sub.add_parser("review", help="30-second memory inbox over recent agent sessions.")
     s_rev.add_argument("--days", type=int, default=None)
     s_rev.add_argument("-l", "--limit", type=int, default=None)
+    s_rev.add_argument("--source", default="", help="Filter candidates by agent source.")
+    s_rev.add_argument(
+        "--project",
+        nargs="?",
+        const="",
+        default=None,
+        help="Filter sessions to current git repo (or explicit repo path/name).",
+    )
+    s_rev.add_argument("--mark", default="", help="Mark a candidate hash non-interactively.")
+    s_rev.add_argument(
+        "--action",
+        choices=["approved", "ignored", "superseded"],
+        default=None,
+        help="Decision recorded by --mark.",
+    )
+    s_rev.add_argument("--target", default="", help="Optional target doc_id when using --mark.")
     s_rev.add_argument("--no-sync", action="store_true")
     s_rev.add_argument("--json", action="store_true")
     s_rev.set_defaults(func=_cmd_review)
@@ -635,11 +793,14 @@ def build_parser() -> argparse.ArgumentParser:
     s_add.add_argument("--tags", default="")
     s_add.add_argument("--title", default="")
     s_add.add_argument("--type", default="learning")
+    s_add.add_argument("--priority", choices=_PRIORITY_CHOICES, default="normal")
+    s_add.add_argument("--anchors", default="", help="Comma-separated repo-relative path[::symbol] anchors.")
     s_add.add_argument("--local", action="store_true", help="Write into <repo>/.rotless/memories/ (fail-closed).")
     s_add.add_argument("--allow-redacted", action="store_true", help="Redact secrets instead of failing with --local.")
     s_add.add_argument("--no-project-tag", action="store_true")
     s_add.add_argument("--source-session", default="")
     s_add.add_argument("--source-ref", default="")
+    s_add.add_argument("--from-candidate", default="", help="Review candidate hash to mark approved on save.")
     s_add.add_argument("--stale-after", default="")
     s_add.add_argument("--verified", action="store_true")
     s_add.add_argument("--force", action="store_true", help="Bypass pre-create duplicate guard.")
@@ -691,11 +852,15 @@ def build_parser() -> argparse.ArgumentParser:
     s_status.set_defaults(func=_cmd_status)
 
     # Hygiene & Trust
-    s_lint = sub.add_parser("lint", help="Audit staleness, broken links, Unicode security, and permissions.")
+    s_lint = sub.add_parser(
+        "lint",
+        help="Audit staleness, drifted anchors, leaked secrets, project paths, Unicode security, and permissions.",
+    )
     s_lint.add_argument("--local", action="store_true", help="Audit only current repository .rotless/memories/.")
     s_lint.add_argument("--fix", action="store_true", help="Preview deterministic fixes (pass --apply to write).")
     s_lint.add_argument("--apply", action="store_true", help="Apply fixes planned by --fix atomically.")
     s_lint.add_argument("--no-sync", action="store_true")
+    s_lint.add_argument("--format", choices=["text", "json", "github"], default="text")
     s_lint.add_argument("--json", action="store_true")
     s_lint.set_defaults(func=_cmd_lint)
 
@@ -713,6 +878,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_sup.add_argument("--by", default="", help="Existing replacement card id/prefix.")
     s_sup.add_argument("--tags", default="")
     s_sup.add_argument("--title", default="")
+    s_sup.add_argument("--from-candidate", default="", help="Review candidate hash to mark superseded on --apply.")
     s_sup.add_argument("--apply", action="store_true", help="Apply atomic CAS update (default is dry-run diff).")
     s_sup.add_argument("--json", action="store_true")
     s_sup.set_defaults(func=_cmd_supersede)
@@ -752,11 +918,42 @@ def build_parser() -> argparse.ArgumentParser:
     s_rm.add_argument("id")
     s_rm.set_defaults(func=_cmd_rm)
 
+    s_edit = sub.add_parser("edit", help="Edit a memory card via $EDITOR or non-interactive field flags.")
+    s_edit.add_argument("id")
+    s_edit.add_argument("--title", default=None)
+    s_edit.add_argument("--content", default=None, help="Replacement body text or '-' for stdin.")
+    s_edit.add_argument("--tags", default=None)
+    s_edit.add_argument("--add-tag", default=None)
+    s_edit.add_argument("--remove-tag", default=None)
+    s_edit.add_argument("--type", default=None)
+    s_edit.add_argument("--priority", choices=_PRIORITY_CHOICES, default=None)
+    s_edit.add_argument("--anchors", default=None)
+    s_edit.add_argument("--add-anchor", default=None)
+    s_edit.add_argument("--remove-anchor", default=None)
+    s_edit.add_argument("--stale-after", default=None)
+    s_edit.add_argument("--clear-stale", action="store_true")
+    s_edit.add_argument("--verify", action="store_true", help="Refresh verified_at timestamp on save.")
+    s_edit.add_argument("--allow-redacted", action="store_true")
+    s_edit.add_argument("--json", action="store_true")
+    s_edit.set_defaults(func=_cmd_edit)
+
+    s_arch = sub.add_parser("archive", help="Archive (or --unarchive) a memory card cleanly via CAS.")
+    s_arch.add_argument("id")
+    s_arch.add_argument("--unarchive", action="store_true", help="Restore an archived card back to stable.")
+    s_arch.add_argument("--json", action="store_true")
+    s_arch.set_defaults(func=_cmd_archive)
+
     # Agent Hook & Indexing
     s_warm = sub.add_parser("warmup", help="Fast-path SessionStart context warmup (hook & human preview).")
     s_warm.add_argument("--cwd", default=None)
     s_warm.add_argument("--budget", type=int, default=None)
     s_warm.add_argument("--format", choices=["text", "claude-hook", "codex-hook", "agy-hook"], default="text")
+    s_warm.add_argument(
+        "--git-diff",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Boost cards anchored to modified git files in trusted repos.",
+    )
     s_warm.add_argument("--explain", action="store_true")
     s_warm.set_defaults(func=_cmd_warmup)
 

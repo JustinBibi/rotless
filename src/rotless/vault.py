@@ -1,4 +1,4 @@
-"""Single write entrypoint for memory cards (add, supersede, delete) with instant SQLite upsert."""
+"""Single write entrypoint for memory cards (add, edit, archive, verify, supersede, promote, delete)."""
 
 from __future__ import annotations
 
@@ -6,17 +6,30 @@ import difflib
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterator
 
+from .anchors import normalize_anchors, normalize_priority, validate_anchors, validate_priority
 from .config import RotlessConfig, ensure_private_dir
-from .fs_atomic import CASConflictError, atomic_write_text, file_lock, find_git_context, sha256_bytes, sha256_text
+from .fs_atomic import (
+    CASConflictError,
+    atomic_write_text,
+    check_confined_path,
+    file_lock,
+    find_git_context,
+    is_path_inside_root,
+    launch_temp_editor,
+    sha256_bytes,
+    sha256_text,
+)
 from .sources import load_memory_file
 from .store import (
     DEMOTED_STATUSES,
+    connect_ro,
     connect_rw,
     delete_document,
     find_similar_memories,
     resolve_document,
+    set_review_decision,
     trust_project,
     upsert_document,
 )
@@ -63,6 +76,120 @@ def _relativize_ref(source_ref: str, project_root: Path | None) -> str:
     return "" if contains_local_abs_path(ref) else redact_secrets(ref)
 
 
+_VALID_STATUSES = frozenset({"stable", "superseded", "deprecated", "archived"})
+_STRUCTURAL_META_KEYS = frozenset({"id", "created_at", "updated_at", "verified_at", "stale_after", "status", "superseded_by"})
+
+
+def _validate_future_stale_after(raw: str, ref_now: datetime) -> str:
+    clean = raw.strip()
+    if not clean:
+        return ""
+    parsed = parse_iso_datetime(clean)
+    if parsed is None:
+        raise ValueError(f"Invalid --stale-after date/timestamp: {clean}")
+    if parsed <= ref_now:
+        raise ValueError("--stale-after must be in the future.")
+    return clean
+
+
+def _iter_frontmatter_strings(meta: dict[str, Any]) -> Iterator[tuple[str, str]]:
+    for key, val in meta.items():
+        if isinstance(val, str):
+            yield key, val
+        elif isinstance(val, (list, tuple)):
+            for item in val:
+                if item is not None:
+                    yield key, str(item)
+
+
+def _assert_project_card_safe(
+    meta: dict[str, Any],
+    body: str,
+    project_root: Path | None,
+    *,
+    action: str,
+) -> None:
+    unsafe = contains_secret(body) or contains_local_abs_path(body)
+    if not unsafe:
+        for key, text in _iter_frontmatter_strings(meta):
+            if contains_secret(text):
+                unsafe = True
+                break
+            if contains_local_abs_path(text):
+                if key == "source_ref" and project_root is not None and is_path_inside_root(text, project_root):
+                    continue
+                unsafe = True
+                break
+    if unsafe:
+        raise ValueError(
+            f"Refusing {action}: detected unredacted secret or workstation-specific path. "
+            "Sanitize the content or pass --allow-redacted."
+        )
+
+
+def _sanitize_frontmatter(
+    meta: dict[str, Any],
+    *,
+    origin: str,
+    project_root: Path | None,
+) -> dict[str, Any]:
+    cleaned: dict[str, Any] = {}
+    for key, val in meta.items():
+        if key in _STRUCTURAL_META_KEYS:
+            cleaned[key] = val
+        elif key == "source_ref":
+            raw_ref = str(val or "").strip()
+            cleaned[key] = (
+                _relativize_ref(raw_ref, project_root)
+                if origin == "project"
+                else strip_invisible_unicode(redact_secrets(raw_ref)).strip()
+            )
+        elif isinstance(val, str):
+            cleaned[key] = strip_invisible_unicode(redact_secrets(val)).strip()
+        elif isinstance(val, list):
+            cleaned[key] = [
+                s
+                for item in val
+                if (s := strip_invisible_unicode(redact_secrets(str(item))).strip())
+            ]
+        else:
+            cleaned[key] = val
+    return cleaned
+
+
+def _resolve_memory_card(
+    conn: Any,
+    cfg: RotlessConfig,
+    id_or_prefix: str,
+    *,
+    action: str,
+) -> tuple[Any, Path, Path]:
+    row = resolve_document(conn, id_or_prefix)
+    if row is None:
+        raise LookupError(f"Card not found: {id_or_prefix}")
+    if str(row["scope"]) != "memory":
+        raise ValueError(f"Refusing to {action} non-memory document: {row['doc_id']}")
+    fpath = Path(str(row["path"]))
+    allowed_root = _allowed_root_for_row(cfg, row)
+    check_confined_path(fpath, allowed_root)
+    if not fpath.is_file():
+        raise ValueError(f"Unsafe or missing card file: {fpath}")
+    return row, fpath, allowed_root
+
+
+def _reload_and_upsert(conn: Any, cfg: RotlessConfig, fpath: Path, row: Any) -> Any:
+    doc = load_memory_file(
+        fpath,
+        cfg,
+        origin=str(row["origin"]),
+        project_root=str(row["project_root"] or ""),
+        repo_key=str(row["repo_key"] or ""),
+    )
+    if doc is not None:
+        upsert_document(conn, doc)
+    return doc
+
+
 def add_card(
     cfg: RotlessConfig,
     content: str,
@@ -70,12 +197,15 @@ def add_card(
     tags: list[str] | str = "",
     title: str = "",
     card_type: str = "learning",
+    priority: str = "normal",
+    anchors: list[str] | str = "",
     local: bool = False,
     cwd: Path | None = None,
     stale_after: str = "",
     verified: bool = False,
     source_session: str = "",
     source_ref: str = "",
+    from_candidate: str = "",
     force: bool = False,
     allow_redacted: bool = False,
     auto_project_tag: bool = True,
@@ -85,44 +215,51 @@ def add_card(
     if not raw_content:
         raise ValueError("Memory content cannot be empty.")
 
+    clean_priority = validate_priority(priority)
+    anchor_list = validate_anchors(anchors)
+
+    tag_list = normalize_tags(tags)
+    if not tag_list:
+        tag_list = ["memory"]
+
     git_ctx = find_git_context(cwd)
     if local and git_ctx is None:
         raise ValueError("--local requires running inside a git repository.")
 
     if local and git_ctx is not None:
         project_root, common_dir, repo_name = git_ctx
-        unsafe_ref = bool(
-            source_ref.strip()
-            and contains_local_abs_path(source_ref)
-            and not _is_inside_project(source_ref, project_root)
-        )
-        if not allow_redacted and (
-            contains_secret(raw_content)
-            or contains_secret(source_ref)
-            or contains_local_abs_path(raw_content)
-            or unsafe_ref
-        ):
-            raise ValueError(
-                "Refusing --local write: detected unredacted secret or workstation-specific path. "
-                "Sanitize the content or pass --allow-redacted."
+        if not allow_redacted:
+            _assert_project_card_safe(
+                {
+                    "title": title.strip(),
+                    "tags": tag_list,
+                    "type": card_type.strip(),
+                    "source_session": source_session.strip(),
+                    "source_ref": source_ref.strip(),
+                    "anchors": anchor_list,
+                },
+                raw_content,
+                project_root,
+                action="--local write",
             )
         clean_ref = _relativize_ref(source_ref, project_root)
     else:
-        clean_ref = redact_secrets(source_ref).strip()
+        clean_ref = strip_invisible_unicode(redact_secrets(source_ref)).strip()
 
     clean_content = strip_invisible_unicode(redact_secrets(raw_content)).strip()
     if not clean_content:
         raise ValueError("Memory content is empty after sanitization.")
 
-    tag_list = normalize_tags(tags)
-    if not tag_list:
-        tag_list = ["memory"]
     if git_ctx is not None and auto_project_tag and not local:
         proj_tag = f"project:{git_ctx[2]}"
         if proj_tag.lower() not in {t.lower() for t in tag_list}:
             tag_list.append(proj_tag)
 
-    card_title = strip_invisible_unicode(title.strip() or derive_title(clean_content)).strip()
+    raw_title = redact_secrets(title.strip()) or derive_title(clean_content)
+    card_title = strip_invisible_unicode(raw_title).strip() or derive_title(clean_content)
+    clean_type = strip_invisible_unicode(redact_secrets(card_type or "learning")).strip() or "learning"
+    clean_session = strip_invisible_unicode(redact_secrets(source_session)).strip()
+    clean_tags = [t for x in tag_list if (t := strip_invisible_unicode(redact_secrets(x)).strip())] or ["memory"]
     uid = str(uuid.uuid4())
     now = _now_iso()
 
@@ -154,14 +291,18 @@ def add_card(
         meta: dict[str, Any] = {
             "id": uid,
             "title": card_title,
-            "type": card_type or "learning",
-            "tags": tag_list,
+            "type": clean_type,
+            "tags": clean_tags,
             "status": "stable",
             "created_at": now,
             "updated_at": now,
-            "source_session": source_session.strip(),
+            "source_session": clean_session,
             "source_ref": clean_ref,
         }
+        if clean_priority != "normal":
+            meta["priority"] = clean_priority
+        if anchor_list:
+            meta["anchors"] = anchor_list
         if stale_after.strip():
             meta["stale_after"] = stale_after.strip()
         if verified:
@@ -180,16 +321,27 @@ def add_card(
             project_root=proj_root_str,
             repo_key=repo_key,
         )
+        doc_id = doc.doc_id if doc else f"mem:{origin}:{uid}"
         if doc is not None:
             upsert_document(conn, doc)
+        if from_candidate.strip():
+            set_review_decision(
+                conn,
+                from_candidate.strip(),
+                "distilled",
+                "approved",
+                target_doc_id=doc_id,
+            )
         conn.commit()
         return {
-            "id": doc.doc_id if doc else f"mem:{origin}:{uid}",
+            "id": doc_id,
             "card_id": uid,
             "origin": origin,
             "path": str(fpath),
             "title": card_title,
             "tags": tag_list,
+            "priority": clean_priority,
+            "anchors": anchor_list,
         }
     finally:
         conn.close()
@@ -209,6 +361,7 @@ def supersede_card(
     new_content: str | None = None,
     tags: list[str] | str = "",
     title: str = "",
+    from_candidate: str = "",
     apply: bool = False,
     verified: bool = True,
     cwd: Path | None = None,
@@ -307,6 +460,14 @@ def supersede_card(
             )
             if doc is not None:
                 upsert_document(conn, doc)
+            if from_candidate.strip():
+                set_review_decision(
+                    conn,
+                    from_candidate.strip(),
+                    "distilled",
+                    "superseded",
+                    target_doc_id=target_doc_id,
+                )
             conn.commit()
             return {
                 "applied": True,
@@ -344,14 +505,6 @@ def delete_card(cfg: RotlessConfig, id_or_prefix: str) -> dict[str, Any]:
         conn.close()
 
 
-def _is_inside_project(raw_ref: str, project_root: Path) -> bool:
-    try:
-        ref_path = Path(raw_ref).expanduser()
-        return ref_path.is_absolute() and ref_path.resolve().is_relative_to(project_root.resolve())
-    except (OSError, ValueError):
-        return False
-
-
 def verify_card(
     cfg: RotlessConfig,
     id_or_prefix: str,
@@ -370,25 +523,14 @@ def verify_card(
     ref_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     now_iso = ref_now.strftime("%Y-%m-%dT%H:%M:%SZ")
     if clean_stale:
-        parsed_stale = parse_iso_datetime(clean_stale)
-        if parsed_stale is None:
-            raise ValueError(f"Invalid --stale-after date/timestamp: {clean_stale}")
-        if parsed_stale <= ref_now:
-            raise ValueError("--stale-after must be in the future.")
+        _validate_future_stale_after(clean_stale, ref_now)
     if extend_days is not None and extend_days < 1:
         raise ValueError("--extend must be >= 1 day.")
 
     with file_lock(cfg.sync_lock_path):
         conn = connect_rw(cfg.db_path)
         try:
-            row = resolve_document(conn, id_or_prefix)
-            if row is None:
-                raise LookupError(f"Card not found: {id_or_prefix}")
-            if str(row["scope"]) != "memory":
-                raise ValueError(f"Refusing to verify non-memory document: {row['doc_id']}")
-            fpath = Path(str(row["path"]))
-            if fpath.is_symlink() or not fpath.is_file():
-                raise ValueError(f"Unsafe or missing card file: {fpath}")
+            row, fpath, allowed_root = _resolve_memory_card(conn, cfg, id_or_prefix, action="verify")
 
             raw_bytes = fpath.read_bytes()
             expected_sha = sha256_bytes(raw_bytes)
@@ -417,17 +559,9 @@ def verify_card(
                 fpath,
                 new_text,
                 expected_sha256=expected_sha,
-                allowed_root=_allowed_root_for_row(cfg, row),
+                allowed_root=allowed_root,
             )
-            doc = load_memory_file(
-                fpath,
-                cfg,
-                origin=str(row["origin"]),
-                project_root=str(row["project_root"]),
-                repo_key=str(row["repo_key"]),
-            )
-            if doc is not None:
-                upsert_document(conn, doc)
+            _reload_and_upsert(conn, cfg, fpath, row)
             conn.commit()
             return {
                 "doc_id": str(row["doc_id"]),
@@ -456,12 +590,9 @@ def _validate_promote_source(
         raise ValueError(f"Card {old_row['doc_id']} is already project-local.")
 
     old_path = Path(str(old_row["path"]))
-    if old_path.is_symlink() or not old_path.is_file():
+    check_confined_path(old_path, cfg.memories_dir)
+    if not old_path.is_file():
         raise ValueError(f"Unsafe or missing card file: {old_path}")
-    if not cfg.memories_dir.exists() or cfg.memories_dir.is_symlink():
-        raise OSError(f"Unsafe global memories directory: {cfg.memories_dir}")
-    if not old_path.resolve(strict=True).is_relative_to(cfg.memories_dir.resolve(strict=True)):
-        raise OSError(f"Refusing to promote file outside global vault: {old_path}")
 
     raw_bytes = old_path.read_bytes()
     meta, body = parse_frontmatter(raw_bytes.decode("utf-8"))
@@ -469,20 +600,10 @@ def _validate_promote_source(
     if status in DEMOTED_STATUSES:
         raise ValueError(f"Refusing to promote {status} card: {old_row['doc_id']}")
 
-    raw_title = str(meta.get("title") or derive_title(body))
-    raw_ref = str(meta.get("source_ref") or "").strip()
-    unsafe_ref = bool(raw_ref and contains_local_abs_path(raw_ref) and not _is_inside_project(raw_ref, project_root))
-    if not allow_redacted and (
-        contains_secret(body)
-        or contains_secret(raw_title)
-        or contains_local_abs_path(body)
-        or contains_local_abs_path(raw_title)
-        or unsafe_ref
-    ):
-        raise ValueError(
-            "Refusing promote: detected unredacted secret or workstation-specific path. "
-            "Sanitize the card or pass --allow-redacted."
-        )
+    if not allow_redacted:
+        audit_meta = dict(meta)
+        audit_meta["title"] = str(meta.get("title") or derive_title(body))
+        _assert_project_card_safe(audit_meta, body, project_root, action="promote")
     return old_row, old_path, raw_bytes, meta, body
 
 
@@ -535,22 +656,38 @@ def promote_card(
             ):
                 raise ValueError(f"Target project card already exists: {target_path}. Pass --force to overwrite.")
 
-            promoted_meta: dict[str, Any] = {k: v for k, v in meta.items() if k != "superseded_by"}
+            promoted_meta = _sanitize_frontmatter(
+                {k: v for k, v in meta.items() if k != "superseded_by"},
+                origin="project",
+                project_root=project_root,
+            )
             promoted_meta.update(
                 {
                     "id": new_card_id,
                     "title": clean_title,
-                    "type": str(meta.get("type") or "learning"),
+                    "type": strip_invisible_unicode(redact_secrets(str(meta.get("type") or "learning"))).strip() or "learning",
                     "tags": new_tags,
                     "status": "stable",
                     "created_at": str(meta.get("created_at") or now),
                     "updated_at": now,
-                    "source_session": str(meta.get("source_session") or ""),
+                    "source_session": strip_invisible_unicode(redact_secrets(str(meta.get("source_session") or ""))).strip(),
                     "source_ref": clean_ref,
                 }
             )
             if str(meta.get("stale_after") or "").strip():
                 promoted_meta["stale_after"] = str(meta["stale_after"]).strip()
+            if "anchors" in meta:
+                norm_anchors = validate_anchors(meta.get("anchors"))
+                if norm_anchors:
+                    promoted_meta["anchors"] = norm_anchors
+                else:
+                    promoted_meta.pop("anchors", None)
+            if "priority" in meta:
+                clean_prio = validate_priority(str(meta.get("priority") or ""))
+                if clean_prio == "normal":
+                    promoted_meta.pop("priority", None)
+                else:
+                    promoted_meta["priority"] = clean_prio
             orig_verified = str(meta.get("verified_at") or "").strip()
             if orig_verified:
                 if not is_verification_stale(orig_verified, meta.get("updated_at") or old_row["updated_at"]):
@@ -638,6 +775,404 @@ def promote_card(
                 "new_card_id": new_card_id,
                 "old_path": str(old_path),
                 "target_path": str(target_path),
+            }
+        finally:
+            conn.close()
+
+
+def _merge_list_field(
+    existing: Any,
+    replace_val: list[str] | str | None,
+    add_val: list[str] | str | None,
+    remove_val: list[str] | str | None,
+    normalizer: Callable[[Any], list[str]],
+) -> list[str]:
+    cur = normalizer(replace_val) if replace_val is not None else normalizer(existing)
+    if add_val is not None:
+        cur = normalizer([*cur, *normalizer(add_val)])
+    if remove_val is not None:
+        rem = {x.lower() for x in normalizer(remove_val)}
+        cur = [x for x in cur if x.lower() not in rem]
+    return cur
+
+
+def _apply_non_interactive_edits(
+    meta: dict[str, Any],
+    body: str,
+    *,
+    title: str | None,
+    content: str | None,
+    tags: list[str] | str | None,
+    add_tags: list[str] | str | None,
+    remove_tags: list[str] | str | None,
+    card_type: str | None,
+    priority: str | None,
+    anchors: list[str] | str | None,
+    add_anchors: list[str] | str | None,
+    remove_anchors: list[str] | str | None,
+    stale_after: str | None,
+    clear_stale: bool,
+    ref_now: datetime,
+) -> tuple[dict[str, Any], str]:
+    new_meta = dict(meta)
+    new_body = content.strip() if content is not None else body.strip()
+    if title is not None:
+        if not title.strip():
+            raise ValueError("Card title cannot be empty.")
+        new_meta["title"] = title.strip()
+    if card_type is not None:
+        if not card_type.strip():
+            raise ValueError("Card type cannot be empty.")
+        new_meta["type"] = card_type.strip()
+    if tags is not None or add_tags is not None or remove_tags is not None:
+        merged_tags = _merge_list_field(new_meta.get("tags") or [], tags, add_tags, remove_tags, normalize_tags)
+        new_meta["tags"] = merged_tags or ["memory"]
+    if priority is not None:
+        clean_prio = validate_priority(priority)
+        if clean_prio == "normal":
+            new_meta.pop("priority", None)
+        else:
+            new_meta["priority"] = clean_prio
+    if anchors is not None or add_anchors is not None or remove_anchors is not None:
+        merged_anchors = _merge_list_field(
+            new_meta.get("anchors") or [], anchors, add_anchors, remove_anchors, validate_anchors
+        )
+        if merged_anchors:
+            new_meta["anchors"] = merged_anchors
+        else:
+            new_meta.pop("anchors", None)
+    if clear_stale:
+        new_meta.pop("stale_after", None)
+    elif stale_after is not None:
+        clean_stale = _validate_future_stale_after(stale_after, ref_now)
+        if clean_stale:
+            new_meta["stale_after"] = clean_stale
+        else:
+            new_meta.pop("stale_after", None)
+    return new_meta, new_body
+
+
+def _validate_edited_card(
+    new_meta: dict[str, Any],
+    new_body: str,
+    *,
+    origin: str,
+    project_root: Path | None,
+    allow_redacted: bool,
+) -> tuple[dict[str, Any], str]:
+    raw_title = str(new_meta.get("title") or "").strip() or derive_title(new_body)
+    if origin == "project" and not allow_redacted:
+        audit_meta = dict(new_meta)
+        audit_meta["title"] = raw_title
+        _assert_project_card_safe(audit_meta, new_body, project_root, action="edit on project card")
+
+    clean_body = strip_invisible_unicode(redact_secrets(new_body)).strip()
+    if not clean_body:
+        raise ValueError("Memory content cannot be empty.")
+    sanitized = _sanitize_frontmatter(new_meta, origin=origin, project_root=project_root)
+    raw_clean_title = strip_invisible_unicode(redact_secrets(raw_title)).strip()
+    sanitized["title"] = raw_clean_title or derive_title(clean_body)
+    sanitized["tags"] = normalize_tags(sanitized.get("tags") or []) or ["memory"]
+
+    if "status" in sanitized:
+        clean_status = str(sanitized.get("status") or "stable").strip().lower() or "stable"
+        if clean_status not in _VALID_STATUSES:
+            opts = ", ".join(sorted(_VALID_STATUSES))
+            raise ValueError(f"Invalid card status '{clean_status}'. Expected one of: {opts}.")
+        sanitized["status"] = clean_status
+
+    if "stale_after" in sanitized:
+        clean_stale = str(sanitized.get("stale_after") or "").strip()
+        if clean_stale:
+            if parse_iso_datetime(clean_stale) is None:
+                raise ValueError(f"Invalid stale_after date/timestamp: {clean_stale}")
+            sanitized["stale_after"] = clean_stale
+        else:
+            sanitized.pop("stale_after", None)
+
+    if "anchors" in sanitized:
+        norm_anc = validate_anchors(sanitized.get("anchors"))
+        if norm_anc:
+            sanitized["anchors"] = norm_anc
+        else:
+            sanitized.pop("anchors", None)
+
+    if "priority" in sanitized:
+        clean_prio = validate_priority(str(sanitized.get("priority") or ""))
+        if clean_prio == "normal":
+            sanitized.pop("priority", None)
+        else:
+            sanitized["priority"] = clean_prio
+    return sanitized, clean_body
+
+
+def _edit_unchanged_result(doc_id: str, card_id: str, fpath: Path, meta: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "doc_id": doc_id,
+        "card_id": card_id,
+        "path": str(fpath),
+        "changed": False,
+        "verified_at": str(meta.get("verified_at") or ""),
+        "needs_verify": False,
+        "priority": normalize_priority(meta.get("priority")),
+        "anchors": normalize_anchors(meta.get("anchors") or []),
+    }
+
+
+def _apply_edit_verify_policy(
+    new_meta: dict[str, Any],
+    orig_meta: dict[str, Any],
+    row: Any,
+    *,
+    verify: bool,
+    use_interactive: bool,
+    ref_now: datetime,
+    now_iso: str,
+) -> bool:
+    orig_verified = str(orig_meta.get("verified_at") or "").strip()
+    eff_status = str(new_meta.get("status") or row["status"] or "stable").strip().lower()
+    eff_stale = str(new_meta.get("stale_after") or "").strip()
+    stale_expired = bool(eff_stale and is_stale(eff_stale, now=ref_now))
+
+    if verify:
+        if eff_status in DEMOTED_STATUSES:
+            raise ValueError(f"Refusing to verify {eff_status} card: {row['doc_id']}")
+        if stale_expired:
+            raise ValueError(
+                f"Card {row['doc_id']} has expired stale_after '{eff_stale}'. "
+                "Pass --stale-after <YYYY-MM-DD> or --clear-stale explicitly."
+            )
+        new_meta["verified_at"] = now_iso
+        return False
+
+    if (
+        use_interactive
+        and orig_verified
+        and eff_status not in DEMOTED_STATUSES
+        and not stale_expired
+        and not is_verification_stale(orig_verified, orig_meta.get("updated_at") or row["updated_at"])
+    ):
+        new_meta["verified_at"] = now_iso
+        return False
+
+    if orig_verified:
+        new_meta["verified_at"] = orig_verified
+        return True
+    return False
+
+
+def edit_card(
+    cfg: RotlessConfig,
+    id_or_prefix: str,
+    *,
+    title: str | None = None,
+    content: str | None = None,
+    tags: list[str] | str | None = None,
+    add_tags: list[str] | str | None = None,
+    remove_tags: list[str] | str | None = None,
+    card_type: str | None = None,
+    priority: str | None = None,
+    anchors: list[str] | str | None = None,
+    add_anchors: list[str] | str | None = None,
+    remove_anchors: list[str] | str | None = None,
+    stale_after: str | None = None,
+    clear_stale: bool = False,
+    verify: bool = False,
+    allow_redacted: bool = False,
+    interactive: bool | None = None,
+    editor_fn: Callable[[str], str | None] | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Edit an existing memory card interactively or via field flags with CAS & SQLite sync."""
+    if stale_after is not None and clear_stale:
+        raise ValueError("Specify at most one of --stale-after or --clear-stale.")
+
+    has_field_updates = any(
+        [
+            title is not None,
+            content is not None,
+            tags is not None,
+            add_tags is not None,
+            remove_tags is not None,
+            card_type is not None,
+            priority is not None,
+            anchors is not None,
+            add_anchors is not None,
+            remove_anchors is not None,
+            stale_after is not None,
+            clear_stale,
+            verify,
+        ]
+    )
+    use_interactive = interactive if interactive is not None else not has_field_updates
+
+    expected_sha = ""
+    edited_text: str | None = None
+    if use_interactive:
+        # Read snapshot and launch $EDITOR outside file_lock so editing never blocks concurrent commands.
+        ro_conn = connect_ro(cfg.db_path, busy_timeout_ms=1000)
+        read_conn = ro_conn if ro_conn is not None else connect_rw(cfg.db_path)
+        try:
+            snap_row, snap_path, _ = _resolve_memory_card(read_conn, cfg, id_or_prefix, action="edit")
+            snap_bytes = snap_path.read_bytes()
+            expected_sha = sha256_bytes(snap_bytes)
+            old_text = snap_bytes.decode("utf-8")
+            snap_meta, _ = parse_frontmatter(old_text)
+            snap_doc_id = str(snap_row["doc_id"])
+            snap_card_id = str(snap_meta.get("id") or snap_row["card_id"])
+        finally:
+            read_conn.close()
+
+        launcher = editor_fn or (lambda txt: launch_temp_editor(txt, prefix="rotless-edit-"))
+        edited_text = launcher(old_text)
+        if edited_text is None or (edited_text == old_text and not verify):
+            return _edit_unchanged_result(snap_doc_id, snap_card_id, snap_path, snap_meta)
+
+    ref_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    now_iso = ref_now.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    with file_lock(cfg.sync_lock_path):
+        conn = connect_rw(cfg.db_path)
+        try:
+            row, fpath, allowed_root = _resolve_memory_card(conn, cfg, id_or_prefix, action="edit")
+            raw_bytes = fpath.read_bytes()
+            disk_sha = sha256_bytes(raw_bytes)
+            if use_interactive and disk_sha != expected_sha:
+                raise CASConflictError(
+                    f"CAS conflict on {fpath}: expected {expected_sha[:12]}, got {disk_sha[:12]}"
+                )
+            if not use_interactive:
+                expected_sha = disk_sha
+
+            old_text = raw_bytes.decode("utf-8")
+            orig_meta, orig_body = parse_frontmatter(old_text)
+            origin = str(row["origin"] or "global")
+            proj_root = Path(str(row["project_root"])) if origin == "project" and row["project_root"] else None
+
+            if use_interactive and edited_text is not None:
+                new_meta, new_body = parse_frontmatter(edited_text)
+                new_meta["id"] = str(orig_meta.get("id") or row["card_id"])
+            else:
+                new_meta, new_body = _apply_non_interactive_edits(
+                    orig_meta,
+                    orig_body,
+                    title=title,
+                    content=content,
+                    tags=tags,
+                    add_tags=add_tags,
+                    remove_tags=remove_tags,
+                    card_type=card_type,
+                    priority=priority,
+                    anchors=anchors,
+                    add_anchors=add_anchors,
+                    remove_anchors=remove_anchors,
+                    stale_after=stale_after,
+                    clear_stale=clear_stale,
+                    ref_now=ref_now,
+                )
+
+            new_meta, clean_body = _validate_edited_card(
+                new_meta,
+                new_body,
+                origin=origin,
+                project_root=proj_root,
+                allow_redacted=allow_redacted,
+            )
+            if not use_interactive and not verify and new_meta == orig_meta and clean_body == orig_body.strip():
+                return _edit_unchanged_result(
+                    str(row["doc_id"]),
+                    str(orig_meta.get("id") or row["card_id"]),
+                    fpath,
+                    orig_meta,
+                )
+
+            needs_verify = _apply_edit_verify_policy(
+                new_meta,
+                orig_meta,
+                row,
+                verify=verify,
+                use_interactive=use_interactive,
+                ref_now=ref_now,
+                now_iso=now_iso,
+            )
+            new_meta["updated_at"] = now_iso
+            final_text = format_frontmatter(new_meta) + clean_body + "\n"
+            atomic_write_text(
+                fpath,
+                final_text,
+                expected_sha256=expected_sha,
+                allowed_root=allowed_root,
+            )
+            doc = _reload_and_upsert(conn, cfg, fpath, row)
+            conn.commit()
+            return {
+                "doc_id": doc.doc_id if doc else str(row["doc_id"]),
+                "card_id": str(new_meta.get("id") or row["card_id"]),
+                "path": str(fpath),
+                "changed": True,
+                "verified_at": str(new_meta.get("verified_at") or ""),
+                "needs_verify": needs_verify,
+                "priority": str(new_meta.get("priority") or "normal"),
+                "anchors": list(new_meta.get("anchors") or []),
+            }
+        finally:
+            conn.close()
+
+
+def archive_card(
+    cfg: RotlessConfig,
+    id_or_prefix: str,
+    *,
+    unarchive: bool = False,
+) -> dict[str, Any]:
+    """Transition a memory card between active ('stable') and 'archived' via CAS."""
+    now_iso = _now_iso()
+    with file_lock(cfg.sync_lock_path):
+        conn = connect_rw(cfg.db_path)
+        try:
+            row, fpath, allowed_root = _resolve_memory_card(conn, cfg, id_or_prefix, action="archive")
+
+            raw_bytes = fpath.read_bytes()
+            expected_sha = sha256_bytes(raw_bytes)
+            meta, body = parse_frontmatter(raw_bytes.decode("utf-8"))
+            cur_status = str(meta.get("status") or row["status"] or "stable").strip().lower()
+
+            if not unarchive:
+                if cur_status == "archived":
+                    return {
+                        "doc_id": str(row["doc_id"]),
+                        "card_id": str(row["card_id"]),
+                        "status": "archived",
+                        "changed": False,
+                        "needs_verify": False,
+                        "path": str(fpath),
+                    }
+                if cur_status == "superseded":
+                    raise ValueError(f"Refusing to archive superseded card: {row['doc_id']}")
+                target_status = "archived"
+            else:
+                if cur_status != "archived":
+                    raise ValueError(f"Card {row['doc_id']} is not archived (status={cur_status}).")
+                target_status = "stable"
+
+            meta["status"] = target_status
+            meta["updated_at"] = now_iso
+            atomic_write_text(
+                fpath,
+                format_frontmatter(meta) + body,
+                expected_sha256=expected_sha,
+                allowed_root=allowed_root,
+            )
+            _reload_and_upsert(conn, cfg, fpath, row)
+            conn.commit()
+            needs_verify = bool(unarchive and str(meta.get("verified_at") or "").strip())
+            return {
+                "doc_id": str(row["doc_id"]),
+                "card_id": str(row["card_id"]),
+                "status": target_status,
+                "changed": True,
+                "needs_verify": needs_verify,
+                "path": str(fpath),
             }
         finally:
             conn.close()

@@ -3,24 +3,44 @@
 from __future__ import annotations
 
 import json
+import os
 import secrets
+import shutil
+import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .anchors import anchor_matches_subpath, check_anchor_path_exists, normalize_anchors, normalize_priority
 from .config import RotlessConfig
-from .fs_atomic import find_git_context, safe_iter_markdown
+from .fs_atomic import find_git_context, resolve_project_memories_dir, safe_iter_markdown, sha256_text
 from .sources import load_memory_file
-from .store import DEMOTED_STATUSES, connect_ro, is_project_trusted
+from .store import DEMOTED_STATUSES, connect_ro, get_document_columns, is_project_trusted
 from .text_utils import (
     fence_untrusted,
     is_stale,
     parse_frontmatter,
+    parse_iso_datetime,
+    parse_json_str_list,
     redact_secrets,
     stitch_overlapping_chunks,
     strip_invisible_unicode,
 )
+
+_PRIORITY_SCORES = {
+    "pinned": 1000.0,
+    "high": 200.0,
+    "normal": 0.0,
+    "low": -50.0,
+}
+_TYPE_SCORES = {
+    "pitfall": 25.0,
+    "decision": 20.0,
+    "architecture": 15.0,
+    "rule": 15.0,
+}
 
 
 def resolve_warmup_cwd(explicit_cwd: str | Path | None = None) -> Path:
@@ -43,8 +63,12 @@ def _load_trusted_project_cards(
     cfg: RotlessConfig,
     project_root: Path,
     repo_key: str,
+    *,
+    now: datetime | None = None,
 ) -> list[dict[str, Any]]:
-    mem_dir = project_root / ".rotless" / "memories"
+    mem_dir = resolve_project_memories_dir(project_root)
+    if mem_dir is None:
+        return []
     cards: list[dict[str, Any]] = []
     for fpath in safe_iter_markdown(mem_dir, max_files=200, max_bytes=65536):
         doc = load_memory_file(
@@ -56,7 +80,7 @@ def _load_trusted_project_cards(
         )
         if doc is None:
             continue
-        if doc.status.lower() in DEMOTED_STATUSES or is_stale(doc.stale_after):
+        if doc.status.lower() in DEMOTED_STATUSES or is_stale(doc.stale_after, now=now):
             continue
         raw_body = ""
         try:
@@ -72,6 +96,10 @@ def _load_trusted_project_cards(
                 "doc_id": doc.doc_id,
                 "title": doc.title,
                 "tags": doc.tags,
+                "card_type": doc.source,
+                "priority": doc.priority,
+                "anchors": doc.anchors,
+                "origin_tier": "project-repo",
                 "body": clean_body,
                 "updated_at": doc.updated_at,
                 "trust": "project-repo",
@@ -109,139 +137,206 @@ def _read_global_card_body(conn: Any, cfg: RotlessConfig, doc_id: str, path_str:
     return strip_invisible_unicode(redact_secrets(stitched)).strip()
 
 
+def _get_git_changed_paths(project_root: Path | None, timeout_sec: float = 0.15) -> tuple[set[str], bool]:
+    if project_root is None or project_root.is_symlink() or not project_root.is_dir():
+        return set(), False
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return set(), False
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
+    try:
+        proc = subprocess.run(  # noqa: S603
+            [
+                git_bin,
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.untrackedCache=false",
+                "-C",
+                str(project_root),
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--ignore-submodules=all",
+            ],
+            capture_output=True,
+            timeout=timeout_sec,
+            check=False,
+            env=env,
+        )
+    except subprocess.TimeoutExpired:
+        return set(), True
+    except (OSError, subprocess.SubprocessError):
+        return set(), False
+    if proc.returncode != 0:
+        return set(), False
+
+    changed: set[str] = set()
+    entries = proc.stdout.split(b"\x00")
+    idx = 0
+    while idx < len(entries):
+        rec = entries[idx]
+        idx += 1
+        if len(rec) < 4:
+            continue
+        status = rec[:2]
+        raw_path = rec[3:].decode("utf-8", errors="replace")
+        if b"R" in status or b"C" in status:
+            idx += 1
+        clean = raw_path.replace("\\", "/").lstrip("./")
+        if clean:
+            changed.add(clean)
+    return changed, False
+
+
+def _score_card(
+    card: dict[str, Any],
+    *,
+    project_root: Path | None,
+    rel_cwd: str,
+    changed_paths: set[str],
+    now: datetime,
+) -> tuple[float, list[str], bool]:
+    """Compute deterministic context-awareness score and fast anchor drift flag."""
+    reasons: list[str] = []
+    priority = normalize_priority(card.get("priority"))
+    score = _PRIORITY_SCORES.get(priority, 0.0)
+    if priority != "normal":
+        reasons.append(f"priority={priority}")
+
+    origin_tier = str(card.get("origin_tier") or "global-fallback")
+    if origin_tier == "project-repo":
+        score += 40.0
+    elif origin_tier == "global-project":
+        score += 20.0
+
+    ctype = str(card.get("card_type") or "").strip().lower()
+    if ctype in _TYPE_SCORES:
+        score += _TYPE_SCORES[ctype]
+        reasons.append(f"type={ctype}")
+
+    all_drifted = False
+    anchors = normalize_anchors(card.get("anchors") or [])
+    if anchors and project_root is not None:
+        valid_anchors = [anc for anc in anchors if check_anchor_path_exists(anc, project_root)[0]]
+        if not valid_anchors:
+            all_drifted = True
+            score -= 80.0
+            reasons.append("anchor-drifted")
+        else:
+            if rel_cwd and rel_cwd != "." and any(anchor_matches_subpath(anc, rel_cwd) for anc in valid_anchors):
+                score += 35.0
+                reasons.append("cwd-anchor")
+            if changed_paths and any(
+                anchor_matches_subpath(anc, cp) for anc in valid_anchors for cp in changed_paths
+            ):
+                score += 50.0
+                reasons.append("git-diff-anchor")
+
+    upd_dt = parse_iso_datetime(str(card.get("updated_at") or ""))
+    if upd_dt is not None:
+        age_days = max(0.0, (now - upd_dt).total_seconds() / 86400.0)
+        score += 15.0 / (1.0 + age_days / 30.0)
+    return round(score, 2), reasons, all_drifted
+
+
+_WARMUP_GLOBAL_SELECT_V1 = (
+    "SELECT doc_id, card_id, source, title, tags, path, updated_at, status, stale_after "
+    "FROM documents WHERE scope = 'memory' AND origin = 'global' ORDER BY updated_at DESC"
+)
+_WARMUP_GLOBAL_SELECT_V2 = (
+    "SELECT doc_id, card_id, source, title, tags, path, updated_at, status, stale_after, anchors, priority "
+    "FROM documents WHERE scope = 'memory' AND origin = 'global' ORDER BY updated_at DESC"
+)
+
+
 def _load_global_cards(
     conn: Any,
     cfg: RotlessConfig,
     repo_name: str,
     include_global_fallback: bool,
     max_candidates: int,
+    *,
+    project_root: Path | None = None,
+    rel_cwd: str = "",
+    changed_paths: set[str] | None = None,
+    now: datetime | None = None,
 ) -> list[dict[str, Any]]:
     if conn is None:
         return []
-    rows = conn.execute(
-        "SELECT doc_id, card_id, title, tags, path, updated_at, status, stale_after "
-        "FROM documents "
-        "WHERE scope = 'memory' AND origin = 'global' "
-        "ORDER BY updated_at DESC"
-    ).fetchall()
+    cols = get_document_columns(conn)
+    sql = _WARMUP_GLOBAL_SELECT_V2 if {"anchors", "priority"}.issubset(cols) else _WARMUP_GLOBAL_SELECT_V1
+    rows = conn.execute(sql).fetchall()
 
+    ref_now = now or datetime.now(timezone.utc)
     proj_tag = f"project:{repo_name}".lower() if repo_name else ""
-    project_matched: list[tuple[Any, list[str], str]] = []
-    explicit_global: list[tuple[Any, list[str], str]] = []
+    candidates: list[dict[str, Any]] = []
 
     for row in rows:
         status = str(row["status"] or "stable").lower()
-        if status in DEMOTED_STATUSES or is_stale(row["stale_after"]):
+        if status in DEMOTED_STATUSES or is_stale(row["stale_after"], now=ref_now):
             continue
-        try:
-            tags = [str(t) for t in json.loads(row["tags"])]
-        except ValueError:
-            tags = []
+        tags = parse_json_str_list(row["tags"])
         tags_lower = {t.lower() for t in tags}
         if proj_tag and proj_tag in tags_lower:
-            project_matched.append((row, tags, f"global vault tag '{proj_tag}'"))
+            origin_tier = "global-project"
+            reason = f"global vault tag '{proj_tag}'"
         elif include_global_fallback and "global" in tags_lower:
-            explicit_global.append((row, tags, "global vault explicit 'global' tag"))
+            origin_tier = "global-fallback"
+            reason = "global vault explicit 'global' tag"
+        else:
+            continue
 
+        row_keys = set(row.keys())
+        anchors = normalize_anchors(parse_json_str_list(row["anchors"])) if "anchors" in row_keys else []
+        priority = normalize_priority(row["priority"]) if "priority" in row_keys else "normal"
+        cand: dict[str, Any] = {
+            "card_id": str(row["card_id"] or row["doc_id"]),
+            "doc_id": str(row["doc_id"]),
+            "title": strip_invisible_unicode(str(row["title"] or "")),
+            "tags": tags,
+            "card_type": str(row["source"] or "learning"),
+            "priority": priority,
+            "anchors": anchors,
+            "origin_tier": origin_tier,
+            "path": str(row["path"] or ""),
+            "updated_at": str(row["updated_at"] or ""),
+            "trust": "global-user",
+            "reason": reason,
+        }
+        sc, sc_reasons, drifted = _score_card(
+            cand,
+            project_root=project_root if origin_tier == "global-project" else None,
+            rel_cwd=rel_cwd,
+            changed_paths=changed_paths or set(),
+            now=ref_now,
+        )
+        cand["score"] = sc
+        cand["score_reasons"] = sc_reasons
+        cand["anchor_drifted"] = drifted
+        candidates.append(cand)
+
+    candidates.sort(key=lambda c: (float(c["score"]), str(c.get("updated_at") or "")), reverse=True)
     out: list[dict[str, Any]] = []
-    for row, tags, reason in [*project_matched, *explicit_global]:
+    for cand in candidates:
         if len(out) >= max_candidates:
             break
-        body = _read_global_card_body(conn, cfg, str(row["doc_id"]), str(row["path"] or ""))
+        body = _read_global_card_body(conn, cfg, cand["doc_id"], cand.pop("path"))
         if not body:
             continue
-        out.append(
-            {
-                "card_id": str(row["card_id"] or row["doc_id"]),
-                "doc_id": str(row["doc_id"]),
-                "title": strip_invisible_unicode(str(row["title"] or "")),
-                "tags": tags,
-                "body": body,
-                "updated_at": str(row["updated_at"] or ""),
-                "trust": "global-user",
-                "reason": reason,
-            }
-        )
+        cand["body"] = body
+        out.append(cand)
     return out
 
 
-def run_warmup(
-    cfg: RotlessConfig,
+def _render_fenced_cards(
+    merged: list[dict[str, Any]],
     *,
-    cwd: Path | None = None,
-    budget: int | None = None,
-    explain: bool = False,
-) -> dict[str, Any]:
-    """Assemble budgeted, nonce-fenced warmup context for the current directory."""
-    t0 = time.monotonic()
-    if not cfg.warmup.enabled:
-        return {
-            "cards": [],
-            "context_text": "",
-            "untrusted_notice": "",
-            "elapsed_ms": round((time.monotonic() - t0) * 1000, 2),
-            "explain": ["warmup disabled in config.toml"],
-            "char_count": 0,
-            "est_tokens": 0,
-        }
-
-    resolved_cwd = cwd or Path.cwd()
-    git_ctx = find_git_context(resolved_cwd)
-    repo_name = git_ctx[2] if git_ctx is not None else ""
-    explain_lines: list[str] = [
-        f"cwd={resolved_cwd}",
-        f"git_repo={git_ctx[0] if git_ctx else 'none'}",
-    ]
-
-    conn = connect_ro(cfg.db_path, busy_timeout_ms=50)
-    untrusted_notice = ""
-    proj_cards: list[dict[str, Any]] = []
-
-    try:
-        if git_ctx is not None:
-            project_root, common_dir, _ = git_ctx
-            mem_dir = project_root / ".rotless" / "memories"
-            if mem_dir.exists() and not mem_dir.is_symlink() and mem_dir.is_dir():
-                if is_project_trusted(conn, project_root):
-                    from .fs_atomic import sha256_text
-
-                    repo_key = sha256_text(str(common_dir.resolve()))[:8]
-                    proj_cards = _load_trusted_project_cards(cfg, project_root, repo_key)
-                    explain_lines.append(f"trusted project overlay: {len(proj_cards)} active cards")
-                else:
-                    pending_files = safe_iter_markdown(mem_dir, max_files=200, max_bytes=65536)
-                    if pending_files:
-                        untrusted_notice = (
-                            f"[rotless] Untrusted project memories in {mem_dir} ({len(pending_files)} files). "
-                            "Inspect and run 'rotless trust' to enable."
-                        )
-                        explain_lines.append(f"untrusted project overlay blocked ({len(pending_files)} files)")
-
-        global_cards = _load_global_cards(
-            conn,
-            cfg,
-            repo_name,
-            cfg.warmup.include_global_fallback,
-            max_candidates=cfg.warmup.max_cards * 2,
-        )
-        explain_lines.append(f"global candidate cards: {len(global_cards)}")
-    finally:
-        if conn is not None:
-            conn.close()
-
-    # Deduplicate by card_id: trusted project card overrides global card.
-    merged: list[dict[str, Any]] = []
-    seen_card_ids: set[str] = set()
-    for card in [*proj_cards, *global_cards]:
-        cid = str(card["card_id"])
-        if cid in seen_card_ids:
-            continue
-        seen_card_ids.add(cid)
-        merged.append(card)
-        if len(merged) >= cfg.warmup.max_cards:
-            break
-
-    max_chars = budget if budget is not None else cfg.warmup.max_chars
+    max_chars: int,
+    explain: bool,
+    explain_lines: list[str],
+) -> tuple[list[dict[str, Any]], str]:
     nonce = secrets.token_hex(6)
     selected: list[dict[str, Any]] = []
     fenced_blocks: list[str] = []
@@ -253,8 +348,9 @@ def run_warmup(
 
     for card in merged:
         title = str(card["title"])
+        title_suffix = " [anchor drifted]" if card.get("anchor_drifted") else ""
         tags_str = ", ".join(card["tags"]) if card["tags"] else "memory"
-        card_body = f"## {title}\nTags: {tags_str}\n\n{card['body']}"
+        card_body = f"## {title}{title_suffix}\nTags: {tags_str}\n\n{card['body']}"
         # Reserve fence & attribute overhead (~140 chars) before wrapping so closing tag is never clipped.
         remaining = max_chars - used_chars - 140
         if remaining < 80:
@@ -272,9 +368,133 @@ def run_warmup(
         selected.append(card)
         used_chars += len(fenced) + 2
         if explain:
-            explain_lines.append(f"  + {card['doc_id']} ({card['reason']})")
+            breakdown = ", ".join(card.get("score_reasons") or [])
+            extra = f"; {breakdown}" if breakdown else ""
+            explain_lines.append(f"  + {card['doc_id']} (score={card.get('score', 0.0)}, {card['reason']}{extra})")
 
     context_text = f"{header}\n\n" + "\n\n".join(fenced_blocks) if fenced_blocks else ""
+    return selected, context_text
+
+
+def run_warmup(
+    cfg: RotlessConfig,
+    *,
+    cwd: Path | None = None,
+    budget: int | None = None,
+    explain: bool = False,
+    git_diff_boost: bool | None = None,
+) -> dict[str, Any]:
+    """Assemble budgeted, context-scored, nonce-fenced warmup context for the current directory."""
+    t0 = time.monotonic()
+    if not cfg.warmup.enabled:
+        return {
+            "cards": [],
+            "context_text": "",
+            "untrusted_notice": "",
+            "elapsed_ms": round((time.monotonic() - t0) * 1000, 2),
+            "explain": ["warmup disabled in config.toml"],
+            "char_count": 0,
+            "est_tokens": 0,
+        }
+
+    ref_now = datetime.now(timezone.utc)
+    resolved_cwd = cwd or Path.cwd()
+    git_ctx = find_git_context(resolved_cwd)
+    project_root = git_ctx[0] if git_ctx is not None else None
+    repo_name = git_ctx[2] if git_ctx is not None else ""
+    rel_cwd = ""
+    if project_root is not None:
+        try:
+            rel_cwd = resolved_cwd.resolve().relative_to(project_root.resolve()).as_posix()
+        except (OSError, ValueError):
+            rel_cwd = ""
+
+    use_git_diff = cfg.warmup.git_diff_boost if git_diff_boost is None else git_diff_boost
+    explain_lines: list[str] = [
+        f"cwd={resolved_cwd}",
+        f"git_repo={project_root if project_root else 'none'}",
+    ]
+
+    conn = connect_ro(cfg.db_path, busy_timeout_ms=50)
+    untrusted_notice = ""
+    proj_cards: list[dict[str, Any]] = []
+    changed_paths: set[str] = set()
+
+    try:
+        repo_trusted = bool(project_root is not None and is_project_trusted(conn, project_root))
+        if use_git_diff and project_root is not None:
+            if repo_trusted:
+                changed_paths, git_timed_out = _get_git_changed_paths(project_root)
+                if git_timed_out:
+                    explain_lines.append("git_diff_boost=timed_out")
+                else:
+                    explain_lines.append(f"git_diff_boost=on ({len(changed_paths)} changed path(s))")
+            else:
+                explain_lines.append("git_diff_boost=skipped (untrusted repo)")
+
+        if git_ctx is not None:
+            proj_root, common_dir, _ = git_ctx
+            mem_dir = resolve_project_memories_dir(proj_root)
+            if mem_dir is not None:
+                if repo_trusted:
+                    repo_key = sha256_text(str(common_dir.resolve()))[:8]
+                    proj_cards = _load_trusted_project_cards(cfg, proj_root, repo_key, now=ref_now)
+                    for pcard in proj_cards:
+                        sc, sc_reasons, drifted = _score_card(
+                            pcard,
+                            project_root=proj_root,
+                            rel_cwd=rel_cwd,
+                            changed_paths=changed_paths,
+                            now=ref_now,
+                        )
+                        pcard["score"] = sc
+                        pcard["score_reasons"] = sc_reasons
+                        pcard["anchor_drifted"] = drifted
+                    explain_lines.append(f"trusted project overlay: {len(proj_cards)} active cards")
+                else:
+                    pending_files = safe_iter_markdown(mem_dir, max_files=200, max_bytes=65536)
+                    if pending_files:
+                        untrusted_notice = (
+                            f"[rotless] Untrusted project memories in {mem_dir} ({len(pending_files)} files). "
+                            "Inspect and run 'rotless trust' to enable."
+                        )
+                        explain_lines.append(f"untrusted project overlay blocked ({len(pending_files)} files)")
+
+        global_cards = _load_global_cards(
+            conn,
+            cfg,
+            repo_name,
+            cfg.warmup.include_global_fallback,
+            max_candidates=cfg.warmup.max_cards * 2,
+            project_root=project_root,
+            rel_cwd=rel_cwd,
+            changed_paths=changed_paths,
+            now=ref_now,
+        )
+        explain_lines.append(f"global candidate cards: {len(global_cards)}")
+    finally:
+        if conn is not None:
+            conn.close()
+
+    # Deduplicate by card_id (trusted project card overrides global card), then rank by score.
+    deduped: list[dict[str, Any]] = []
+    seen_card_ids: set[str] = set()
+    for card in [*proj_cards, *global_cards]:
+        cid = str(card["card_id"])
+        if cid in seen_card_ids:
+            continue
+        seen_card_ids.add(cid)
+        deduped.append(card)
+    deduped.sort(key=lambda c: (float(c.get("score") or 0.0), str(c.get("updated_at") or "")), reverse=True)
+    merged = deduped[: cfg.warmup.max_cards]
+
+    max_chars = budget if budget is not None else cfg.warmup.max_chars
+    selected, context_text = _render_fenced_cards(
+        merged,
+        max_chars=max_chars,
+        explain=explain,
+        explain_lines=explain_lines,
+    )
     elapsed_ms = round((time.monotonic() - t0) * 1000, 2)
     return {
         "cards": selected,

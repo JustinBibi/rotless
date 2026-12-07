@@ -5,7 +5,10 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import os
+import shlex
+import shutil
 import stat
+import subprocess
 import tempfile
 import time
 from contextlib import contextmanager
@@ -54,6 +57,76 @@ def _check_no_symlink_under(target: Path, allowed_root: Path | None) -> None:
         parent_real = target.parent.resolve(strict=True)
         if not parent_real.is_relative_to(root_real):
             raise OSError(f"Path {target} escapes allowed root {allowed_root}")
+
+
+def check_confined_path(target: Path, allowed_root: Path | None) -> None:
+    """Verify target and its ancestors are free of symlinks and stay within allowed_root."""
+    _check_no_symlink_under(target, allowed_root)
+    if allowed_root is not None and target.exists():
+        root_real = allowed_root.resolve(strict=True)
+        target_real = target.resolve(strict=True)
+        if not target_real.is_relative_to(root_real):
+            raise OSError(f"Path {target} escapes allowed root {allowed_root}")
+
+
+def is_path_inside_root(raw_path: str, root: Path) -> bool:
+    """Return True if raw_path is an absolute path resolving inside root."""
+    if not raw_path:
+        return False
+    try:
+        cand = Path(raw_path).expanduser()
+        return cand.is_absolute() and cand.resolve().is_relative_to(root.resolve())
+    except (OSError, ValueError):
+        return False
+
+
+def resolve_project_memories_dir(project_root: Path) -> Path | None:
+    """Safely resolve <project_root>/.rotless/memories without following symlinks on .rotless or memories."""
+    if project_root.is_symlink() or not project_root.is_dir():
+        return None
+    dot_dir = project_root / ".rotless"
+    mem_dir = dot_dir / "memories"
+    if dot_dir.is_symlink() or mem_dir.is_symlink() or not mem_dir.is_dir():
+        return None
+    try:
+        root_real = project_root.resolve(strict=True)
+        mem_real = mem_dir.resolve(strict=True)
+    except OSError:
+        return None
+    return mem_real if mem_real.is_relative_to(root_real) else None
+
+
+def launch_temp_editor(
+    initial_text: str,
+    *,
+    prefix: str = "rotless-edit-",
+    raise_on_error: bool = True,
+) -> str | None:
+    """Open initial_text in $VISUAL/$EDITOR inside an isolated 0700 temp directory."""
+    editor_raw = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
+    parts = shlex.split(editor_raw)
+    if not parts:
+        return None
+    exe = shutil.which(parts[0])
+    if not exe:
+        if raise_on_error:
+            raise ValueError(f"Editor not found: {parts[0]}")
+        return None
+
+    with tempfile.TemporaryDirectory(prefix=prefix) as tmp_dir:
+        os.chmod(tmp_dir, 0o700)
+        tmp_path = Path(tmp_dir) / "card.md"
+        fd = os.open(str(tmp_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(initial_text)
+        proc = subprocess.run([exe, *parts[1:], str(tmp_path)], check=False)  # noqa: S603
+        if proc.returncode != 0:
+            if raise_on_error:
+                raise ValueError(f"Editor exited with code {proc.returncode}.")
+            return None
+        if tmp_path.is_symlink() or not tmp_path.is_file():
+            raise OSError(f"Unsafe edited temp file: {tmp_path}")
+        return tmp_path.read_text(encoding="utf-8")
 
 
 def _fsync_dir(directory: Path) -> None:

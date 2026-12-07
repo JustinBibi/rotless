@@ -12,6 +12,7 @@ from .base import (
     IntegrationPlan,
     PlanStep,
     build_hook_command,
+    is_template_current,
     load_json_strict,
     load_template,
     write_json_atomic,
@@ -65,14 +66,15 @@ class AntigravityAdapter(IntegrationAdapter):
         rot_section = data.get("rotless") if isinstance(data.get("rotless"), dict) else {}
         ss = rot_section.get("SessionStart") if isinstance(rot_section.get("SessionStart"), list) else []
         hook_installed = any(isinstance(e, dict) and HOOK_MARKER in str(e.get("command") or "") for e in ss)
-        skill_installed = self.skill_path.is_file()
-        if hook_installed and skill_installed:
+        skill_current = is_template_current(self.skill_path, "SKILL.md")
+        if hook_installed and skill_current:
             return IntegrationPlan(agent=self.name, status="already_installed")
         steps: list[PlanStep] = []
         if not hook_installed:
             steps.append(PlanStep(self.hooks_path, "Add rotless SessionStart hook"))
-        if not skill_installed:
-            steps.append(PlanStep(self.skill_path, "Install rotless SKILL.md"))
+        if not skill_current:
+            verb = "Update" if self.skill_path.exists() else "Install"
+            steps.append(PlanStep(self.skill_path, f"{verb} rotless SKILL.md"))
         return IntegrationPlan(agent=self.name, status="ready", steps=steps)
 
     def apply_install(self, bin_path: str | None = None) -> list[str]:
@@ -81,7 +83,10 @@ class AntigravityAdapter(IntegrationAdapter):
             return []
         modified: list[str] = []
         data, _ = load_json_strict(self.hooks_path)
-        if data is not None:
+        rot_section = data.get("rotless") if (data is not None and isinstance(data.get("rotless"), dict)) else {}
+        ss = rot_section.get("SessionStart") if isinstance(rot_section.get("SessionStart"), list) else []
+        hook_installed = any(isinstance(e, dict) and HOOK_MARKER in str(e.get("command") or "") for e in ss)
+        if data is not None and not hook_installed:
             cmd = build_hook_command(bin_path, "agy-hook")
             data["rotless"] = {
                 "SessionStart": [{"type": "command", "command": cmd, "timeout": 5}],
@@ -89,14 +94,15 @@ class AntigravityAdapter(IntegrationAdapter):
             write_json_atomic(self.hooks_path, data, allowed_root=self.config_dir)
             modified.append(str(self.hooks_path))
 
-        ensure_private_dir(self.skill_path.parent)
-        atomic_write_text(
-            self.skill_path,
-            load_template("SKILL.md"),
-            allowed_root=self.config_dir,
-            mode=0o644,
-        )
-        modified.append(str(self.skill_path))
+        if not is_template_current(self.skill_path, "SKILL.md"):
+            ensure_private_dir(self.skill_path.parent)
+            atomic_write_text(
+                self.skill_path,
+                load_template("SKILL.md"),
+                allowed_root=self.config_dir,
+                mode=0o644,
+            )
+            modified.append(str(self.skill_path))
         return modified
 
     def plan_uninstall(self) -> IntegrationPlan:

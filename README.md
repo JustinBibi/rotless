@@ -40,6 +40,18 @@ rotless review
 rotless warmup --explain
 ```
 
+### Upgrade
+
+```bash
+# PyPI install (also refreshes agent SKILL.md / Cursor rule templates)
+uv tool upgrade rotless && rotless init -y
+
+# Or if installed directly from GitHub
+uv tool install --upgrade git+https://github.com/JustinBibi/rotless.git && rotless init -y
+```
+
+Your Markdown memories and `config.toml` remain untouched, and SQLite migrates automatically.
+
 ### Let Your Coding Agent Set Up & Operate `rotless`
 
 Point any AI coding agent (Claude Code, Codex, Cursor, Antigravity, etc.) directly at [`llms.txt`](llms.txt):
@@ -89,11 +101,11 @@ Measured on `Darwin arm64 | Python 3.11.14 | SQLite 3.50.4` (`scale=1000` global
 
 | Metric | Value |
 | :--- | :--- |
-| In-process `warmup` latency (p50 / p95) | `6.89 ms` / `8.71 ms` |
-| End-to-end CLI wall-clock `warmup` (p50 / p95) | `57.03 ms` / `61.18 ms` |
+| In-process `warmup` latency (p50 / p95) | `7.41 ms` / `8.61 ms` |
+| End-to-end CLI wall-clock `warmup` (p50 / p95) | `65.12 ms` / `85.62 ms` |
 | Context size (Naive full dump vs `rotless warmup`) | `25,632 chars` -> `2,448 chars` (`-90.4%`) |
 | Stale/Superseded leakage @ Top-5 (Naive FTS5 vs `rotless`) | `40.0%` vs `0.0%` |
-| SQLite index size | `1,180.0 KB` |
+| SQLite index size | `1,208.0 KB` |
 
 Reproduce locally:
 
@@ -108,23 +120,25 @@ See [benchmarks/README.md](benchmarks/README.md) for metric definitions and hone
 ## Command Reference
 
 ### Core
-- `rotless init [--dry-run] [--uninstall] [-y]` — Initialize local config, install Tier 1 agent hooks/skills, and run Day-0 session discovery.
-- `rotless review [--days 14] [--json]` — 30-second Top-5 memory inbox (`[a]pprove`, `[l]ocal-save`, `[s]upersede`, `[e]dit`, `[i]gnore`, `[n]ext`, `[q]uit`).
-- `rotless add "<content>" --tags ... [--local] [--verified]` (alias `create`) — Create a card with duplicate detection and instant SQLite indexing.
+- `rotless init [--dry-run] [--uninstall] [-y]` — Initialize local config, install or refresh Tier 1 agent hooks/skills, and run Day-0 session discovery.
+- `rotless review [--days 14] [--source <agent>] [--project [path]] [--mark <hash> --action ...] [--json]` — 30-second Top-5 memory inbox with smart supersede suggestions and non-interactive agent mark closure.
+- `rotless add "<content>" --tags ... [--priority pinned|high|normal|low] [--anchors "path[::sym]"] [--from-candidate <hash>] [--local] [--verified]` (alias `create`) — Create a card with duplicate detection and instant SQLite indexing.
 - `rotless search "<query>" [--scope memory|session|all] [--tags ...] [--all-chunks]` — Local FTS5 BM25 + CJK search (AND-first with OR fallback, collapsed per doc by default) and anti-rot demotion.
 - `rotless handoff {list|search|show}` — Read-only cross-agent session browser and hybrid summary renderer.
 - `rotless status` (alias `stats`) — Single-screen overview of memories, sessions, trusted repos, lint health, and agents.
 
 ### Hygiene & Trust
-- `rotless lint [--local] [--fix] [--apply] [--json]` — Audit stale cards, broken `superseded_by` links, invisible Unicode, and file permissions (exits `1` when unhealthy); `--fix` previews deterministic repairs (`--apply` to write).
+- `rotless lint [--local] [--fix] [--apply] [--format text|json|github] [--json]` — Audit stale cards, drifted code anchors, leaked secrets, project workstation paths, broken `superseded_by` links, invisible Unicode, excessive `pinned` cards, and file permissions (exits `1` when unhealthy).
+- `rotless edit <id> [--title ...] [--add-tag ...] [--anchors ...] [--priority ...] [--verify]` — Edit a card via `$EDITOR` or non-interactive flags with CAS and instant SQLite sync.
+- `rotless archive <id> [--unarchive]` — Transition a card between `stable` and `archived` via CAS.
 - `rotless verify <id> [--stale-after DATE | --extend DAYS | --clear-stale]` — Refresh `verified_at` via CAS while guarding against silently clearing expired `stale_after` dates.
-- `rotless supersede <old_id> ["new text" | --by <new_id>] [--apply]` — Atomically mark an older card superseded using SHA-256 CAS.
+- `rotless supersede <old_id> ["new text" | --by <new_id>] [--from-candidate <hash>] [--apply]` — Atomically mark an older card superseded using SHA-256 CAS.
 - `rotless promote <id> [--keep-global] [--apply]` — Safely graduate a personal global card into `<repo>/.rotless/memories/` (fail-closed, dry-run by default).
 - `rotless trust [path] | --list` / `rotless untrust [path]` — Manage explicit trust for repository `.rotless/memories/` overlays.
 - `rotless show <id>` (`get`) / `rotless ls` (`list`) / `rotless rm <id>` (`delete`) — Inspect, list, or delete cards.
 
 ### Agent Hook & Indexing
-- `rotless warmup [--format text|claude-hook|codex-hook|agy-hook] [--explain]` — Fast-path SessionStart context assembly.
+- `rotless warmup [--format text|claude-hook|codex-hook|agy-hook] [--git-diff | --no-git-diff] [--explain]` — Fast-path context-scored SessionStart warmup (`priority`, `type`, `cwd`/anchor relevance, fast drift badge, optional trusted-repo `--git-diff` boost).
 - `rotless sync [--scope memory|session|all] [--dry-run] [--force]` — Explicit incremental or full index rebuild.
 
 ---

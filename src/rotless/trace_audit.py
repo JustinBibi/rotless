@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from .fs_atomic import sha256_text
@@ -82,24 +83,61 @@ def _extract_error_lines(body: str) -> list[str]:
     return hits
 
 
+def _prepare_project_filter(project_filter: str) -> tuple[str, Path | None]:
+    clean = (project_filter or "").strip()
+    if not clean:
+        return "", None
+    if "/" in clean or "\\" in clean:
+        try:
+            return "", Path(clean).expanduser().resolve()
+        except (OSError, ValueError):
+            return "", Path(clean)
+    return clean.lower(), None
+
+
+def _matches_project_filter(source_ref: str, name_filter: str, path_filter: Path | None) -> bool:
+    if not name_filter and path_filter is None:
+        return True
+    ref = (source_ref or "").strip()
+    if not ref:
+        return False
+    if path_filter is not None:
+        try:
+            ref_path = Path(ref).expanduser().resolve()
+            return ref_path == path_filter or ref_path.is_relative_to(path_filter)
+        except (OSError, ValueError):
+            return False
+    parts = [p.lower() for p in Path(ref.replace("\\", "/")).parts]
+    return name_filter in parts
+
+
 def scan_candidates(
     conn: sqlite3.Connection,
     *,
     days: int = 14,
     limit: int = 20,
     min_error_count: int = 2,
+    source: str = "",
+    project_root: str = "",
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Deterministically extract high-confidence error clusters and explicit user corrections."""
     ref_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     cutoff = ref_now - timedelta(days=max(1, days))
+    src_filter = (source or "").strip().lower()
+    name_filter, path_filter = _prepare_project_filter(project_root)
 
     doc_rows = conn.execute(
         "SELECT doc_id, source, title, source_session, source_ref, updated_at "
         "FROM documents WHERE scope = 'session' ORDER BY updated_at DESC"
     ).fetchall()
     recent_docs = [
-        r for r in doc_rows if (dt := parse_iso_datetime(r["updated_at"])) is not None and dt >= cutoff
+        r
+        for r in doc_rows
+        if (dt := parse_iso_datetime(r["updated_at"])) is not None
+        and dt >= cutoff
+        and (not src_filter or str(r["source"] or "").strip().lower() == src_filter)
+        and _matches_project_filter(str(r["source_ref"] or ""), name_filter, path_filter)
     ]
 
     err_buckets: dict[str, dict[str, Any]] = {}
@@ -109,7 +147,7 @@ def scan_candidates(
     for doc in recent_docs:
         src_session = str(doc["source_session"] or "")
         src_agent = str(doc["source"] or "session")
-        src_ref = str(doc["source_ref"] or "")
+        src_ref = strip_invisible_unicode(redact_secrets(str(doc["source_ref"] or ""))).strip()
         chunks = conn.execute(
             "SELECT raw_text FROM chunks WHERE doc_id = ? ORDER BY chunk_idx ASC",
             (doc["doc_id"],),

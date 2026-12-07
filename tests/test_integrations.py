@@ -9,6 +9,7 @@ from pathlib import Path
 
 from rotless.config import RotlessConfig
 from rotless.integrations import run_init
+from rotless.integrations.base import load_template
 
 
 def test_init_idempotent_backup_and_uninstall(
@@ -77,3 +78,64 @@ def test_jsonc_comments_trigger_manual_required_without_overwrite(
     report = json.loads(capsys.readouterr().out)
     assert report["plans"][0]["status"] == "manual_required"
     assert settings.read_text(encoding="utf-8") == jsonc_content
+
+
+def test_init_updates_outdated_skill_and_cursor_templates_without_rewriting_hooks(
+    cfg: RotlessConfig,
+    fake_agent_home: Path,
+    fake_git_repo: Path,
+    capsys,
+) -> None:
+    claude_settings = fake_agent_home / ".claude" / "settings.json"
+    claude_settings.write_text("{}", encoding="utf-8")
+    (fake_agent_home / ".codex").mkdir(parents=True, exist_ok=True)
+    (fake_agent_home / ".gemini" / "config").mkdir(parents=True, exist_ok=True)
+    (fake_agent_home / ".gemini" / "config" / "hooks.json").write_text("{}", encoding="utf-8")
+    (fake_git_repo / ".cursor").mkdir(exist_ok=True)
+
+    assert run_init(cfg, yes=True, no_scan=True, home=fake_agent_home, cwd=fake_git_repo) == 0
+    capsys.readouterr()
+
+    skill_paths = [
+        fake_agent_home / ".claude" / "skills" / "rotless" / "SKILL.md",
+        fake_agent_home / ".codex" / "skills" / "rotless" / "SKILL.md",
+        fake_agent_home / ".gemini" / "config" / "skills" / "rotless" / "SKILL.md",
+    ]
+    cursor_rule = fake_git_repo / ".cursor" / "rules" / "rotless.mdc"
+    for sp in skill_paths:
+        sp.write_text("old v0.2 skill", encoding="utf-8")
+    cursor_rule.write_text("old v0.2 cursor rule", encoding="utf-8")
+
+    # Dry-run reports 'ready' targeting only the 4 outdated templates and prints 'Update ...'.
+    assert run_init(cfg, dry_run=True, no_scan=True, home=fake_agent_home, cwd=fake_git_repo) == 0
+    dry_text = capsys.readouterr().out
+    assert "Update rotless SKILL.md" in dry_text
+    assert "Update Cursor project rule" in dry_text
+
+    assert run_init(cfg, dry_run=True, no_scan=True, as_json=True, home=fake_agent_home, cwd=fake_git_repo) == 0
+    dry_report = json.loads(capsys.readouterr().out)
+    assert all(p["status"] == "ready" for p in dry_report["plans"])
+    planned_files = {f for p in dry_report["plans"] for f in p["files"]}
+    assert planned_files == {*(str(p) for p in skill_paths), str(cursor_rule)}
+    assert cursor_rule.read_text(encoding="utf-8") == "old v0.2 cursor rule"
+
+    # Applying init refreshes all 4 templates without rewriting existing hook config files or creating extra backups.
+    assert run_init(cfg, yes=True, no_scan=True, as_json=True, home=fake_agent_home, cwd=fake_git_repo) == 0
+    applied = json.loads(capsys.readouterr().out)
+    modified_set = set(applied["modified"])
+    assert {str(p) for p in skill_paths}.issubset(modified_set)
+    assert str(cursor_rule) in modified_set
+    assert str(claude_settings) not in modified_set
+    assert str(fake_agent_home / ".codex" / "hooks.json") not in modified_set
+    assert str(fake_agent_home / ".gemini" / "config" / "hooks.json") not in modified_set
+    assert not (fake_agent_home / ".claude" / "settings.json.rotless.1.bak").exists()
+
+    expected_skill = load_template("SKILL.md")
+    for sp in skill_paths:
+        assert sp.read_text(encoding="utf-8") == expected_skill
+    assert cursor_rule.read_text(encoding="utf-8") == load_template("cursor_rule.mdc")
+
+    # Subsequent init is a clean no-op again.
+    assert run_init(cfg, yes=True, no_scan=True, as_json=True, home=fake_agent_home, cwd=fake_git_repo) == 0
+    third = json.loads(capsys.readouterr().out)
+    assert third["modified"] == []

@@ -13,6 +13,7 @@ from .base import (
     IntegrationPlan,
     PlanStep,
     build_hook_command,
+    is_template_current,
     load_json_strict,
     load_template,
     write_json_atomic,
@@ -64,14 +65,15 @@ class ClaudeCodeAdapter(IntegrationAdapter):
         hooks = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
         ss = hooks.get("SessionStart") if isinstance(hooks.get("SessionStart"), list) else []
         hook_installed = any(_is_rotless_entry(item) for item in ss)
-        skill_installed = self.skill_path.is_file()
-        if hook_installed and skill_installed:
+        skill_current = is_template_current(self.skill_path, "SKILL.md")
+        if hook_installed and skill_current:
             return IntegrationPlan(agent=self.name, status="already_installed")
         steps: list[PlanStep] = []
         if not hook_installed:
             steps.append(PlanStep(self.settings_path, "Add SessionStart warmup hook"))
-        if not skill_installed:
-            steps.append(PlanStep(self.skill_path, "Install rotless SKILL.md"))
+        if not skill_current:
+            verb = "Update" if self.skill_path.exists() else "Install"
+            steps.append(PlanStep(self.skill_path, f"{verb} rotless SKILL.md"))
         return IntegrationPlan(agent=self.name, status="ready", steps=steps)
 
     def apply_install(self, bin_path: str | None = None) -> list[str]:
@@ -80,7 +82,10 @@ class ClaudeCodeAdapter(IntegrationAdapter):
             return []
         modified: list[str] = []
         data, _ = load_json_strict(self.settings_path)
-        if data is not None:
+        hooks = data.get("hooks") if (data is not None and isinstance(data.get("hooks"), dict)) else {}
+        ss_cur = hooks.get("SessionStart") if isinstance(hooks.get("SessionStart"), list) else []
+        hook_installed = any(_is_rotless_entry(item) for item in ss_cur)
+        if data is not None and not hook_installed:
             hooks = data.setdefault("hooks", {})
             if not isinstance(hooks, dict):
                 hooks = {}
@@ -94,14 +99,15 @@ class ClaudeCodeAdapter(IntegrationAdapter):
                 write_json_atomic(self.settings_path, data, allowed_root=self.root_dir)
                 modified.append(str(self.settings_path))
 
-        ensure_private_dir(self.skill_path.parent)
-        atomic_write_text(
-            self.skill_path,
-            load_template("SKILL.md"),
-            allowed_root=self.root_dir,
-            mode=0o644,
-        )
-        modified.append(str(self.skill_path))
+        if not is_template_current(self.skill_path, "SKILL.md"):
+            ensure_private_dir(self.skill_path.parent)
+            atomic_write_text(
+                self.skill_path,
+                load_template("SKILL.md"),
+                allowed_root=self.root_dir,
+                mode=0o644,
+            )
+            modified.append(str(self.skill_path))
         return modified
 
     def plan_uninstall(self) -> IntegrationPlan:

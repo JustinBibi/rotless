@@ -8,7 +8,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from ..config import ensure_private_dir, ensure_private_file
-from .schema import SCHEMA_VERSION, init_schema
+from .schema import SCHEMA_VERSION, migrate_schema
 
 
 def _restrict_wal_files(db_path: Path) -> None:
@@ -57,7 +57,7 @@ def connect_rw(db_path: Path, busy_timeout_ms: int = 5000) -> sqlite3.Connection
         try:
             again_ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
             if again_ver < SCHEMA_VERSION:
-                init_schema(conn)
+                migrate_schema(conn, again_ver)
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.commit()
         except Exception:

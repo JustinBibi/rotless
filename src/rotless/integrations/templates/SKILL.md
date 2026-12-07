@@ -10,11 +10,13 @@ description: >-
 
 ## Rules
 1. Search before guessing: `rotless search "<topic>" --scope memory`
-2. Record durable lessons (never store secrets): `rotless add "<concise lesson>" --tags "<tag1>,<tag2>" --verified`
-3. Evolve or re-verify outdated memories instead of piling duplicates:
+2. Record durable lessons (never store secrets): `rotless add "<concise lesson>" --tags "<tag1>,<tag2>" [--anchors "src/path.py::Symbol"] [--priority high] --verified`
+3. Evolve, edit, archive, or re-verify outdated memories instead of piling duplicates:
+   - Edit in-place: `rotless edit <id> --title "..." --add-anchor "src/file.py" --verify`
    - Replace: `rotless supersede <old_id> "<updated truth>" --apply`
+   - Archive obsolete notes cleanly: `rotless archive <id>`
    - Confirm still valid: `rotless verify <id>` (add `--extend 90` or `--clear-stale` if `stale_after` expired)
    - Share a personal card with the repo team: `rotless promote <id> --apply`
-4. Distill inbox candidates on user request: run `rotless review --json`, rewrite high-signal candidates into crisp technical notes, and save via `rotless add`.
+4. Distill inbox candidates on user request: run `rotless review --json [--project] [--source <agent>]`, save with `rotless add ... --from-candidate <hash>` (or `rotless supersede ... --from-candidate <hash> --apply`), or dismiss with `rotless review --mark <hash> --action ignored`.
 5. Resume context from other coding agents: `rotless handoff list` / `rotless handoff search "<query>"` / `rotless handoff show <id>`.
-6. Check and repair memory hygiene in CI or before release: `rotless lint` (preview fixes with `rotless lint --fix`, apply with `--apply`).
+6. Check and repair memory hygiene in CI or before release: `rotless lint [--format github]` (preview fixes with `rotless lint --fix`, apply with `--apply`).

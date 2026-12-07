@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from ..fs_atomic import atomic_write_text, find_git_context
-from .base import IntegrationAdapter, IntegrationPlan, PlanStep, load_template
+from .base import IntegrationAdapter, IntegrationPlan, PlanStep, is_template_current, load_template
 
 
 class CursorAdapter(IntegrationAdapter):
@@ -31,12 +31,13 @@ class CursorAdapter(IntegrationAdapter):
         rule = self._rule_path()
         if root is None or rule is None or not self.detect():
             return IntegrationPlan(agent=self.name, status="not_detected")
-        if rule.is_file():
+        if is_template_current(rule, "cursor_rule.mdc"):
             return IntegrationPlan(agent=self.name, status="already_installed")
+        verb = "Update" if rule.exists() else "Install"
         return IntegrationPlan(
             agent=self.name,
             status="ready",
-            steps=[PlanStep(rule, "Install Cursor project rule")],
+            steps=[PlanStep(rule, f"{verb} Cursor project rule")],
         )
 
     def apply_install(self, bin_path: str | None = None) -> list[str]:

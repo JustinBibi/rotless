@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
 from .config import RotlessConfig, ensure_private_dir
-from .fs_atomic import file_lock, find_git_context, safe_iter_markdown, sha256_text
+from .fs_atomic import file_lock, find_git_context, resolve_project_memories_dir, safe_iter_markdown, sha256_text
 from .sources import collect_memories, collect_protected_source_sessions, collect_sessions
 from .store import (
+    SCHEMA_VERSION,
     connect_ro,
     connect_rw,
     delete_document,
@@ -46,11 +48,15 @@ def run_sync(
             trusted = list_registered_projects(conn, trusted_only=True)
             prev_chunk_sig = get_sync_meta(conn, "chunk_config_sig")
             sig_changed = prev_chunk_sig is not None and prev_chunk_sig != cfg.chunk_config_sig
+            prev_schema = get_sync_meta(conn, "indexed_schema_version")
             existing_map = {sc: get_existing_doc_hashes(conn, sc) for sc in scopes}
         finally:
             conn.close()
 
         effective_force = force or sig_changed
+        schema_upgraded = (
+            prev_schema is not None and prev_schema != str(SCHEMA_VERSION) and bool(existing_map.get("memory"))
+        )
         collected: dict[str, tuple[list[Any], set[str], int, list[str]]] = {}
         protected = collect_protected_source_sessions(cfg, trusted) if "session" in scopes else set()
 
@@ -60,7 +66,7 @@ def run_sync(
                     cfg,
                     existing_map[sc],
                     trusted,
-                    force=effective_force,
+                    force=effective_force or schema_upgraded,
                     warn=warn,
                 )
                 collected[sc] = (docs, active_ids, skipped, missing_projs)
@@ -107,6 +113,7 @@ def run_sync(
                 summary["total_upserted"] += len(docs)
                 summary["total_removed"] += len(stale_ids)
             set_sync_meta(conn, "chunk_config_sig", cfg.chunk_config_sig)
+            set_sync_meta(conn, "indexed_schema_version", str(SCHEMA_VERSION))
             conn.commit()
         except Exception:
             conn.rollback()
@@ -124,13 +131,13 @@ def _norm_path(path_str: str) -> str:
 
 
 def _dir_needs_sync(
-    mem_dir: Path,
+    mem_dir: Path | None,
     existing_path_mtimes: dict[str, float],
     *,
     max_files: int = 2000,
     max_bytes: int = 262144,
 ) -> bool:
-    if not mem_dir.is_dir():
+    if mem_dir is None or not mem_dir.is_dir():
         return bool(existing_path_mtimes)
     files = safe_iter_markdown(mem_dir, max_files=max_files, max_bytes=max_bytes)
     disk_mtimes: dict[str, float] = {}
@@ -176,8 +183,24 @@ def maybe_auto_sync(
         trusted = list_registered_projects(conn, trusted_only=True)
         git_ctx = find_git_context(cwd)
         current_trusted = bool(git_ctx and is_project_trusted(conn, git_ctx[0]))
+        db_user_ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        try:
+            indexed_schema = get_sync_meta(conn, "indexed_schema_version")
+        except sqlite3.Error:
+            indexed_schema = None
     finally:
         conn.close()
+
+    needs_schema_reindex = bool(
+        existing_paths
+        and (
+            db_user_ver < SCHEMA_VERSION
+            or (indexed_schema is not None and indexed_schema != str(SCHEMA_VERSION))
+        )
+    )
+    if needs_schema_reindex:
+        run_sync(cfg, scope="memory", warn=warn)
+        return True
 
     global_existing = {
         _norm_path(p): mt for k, (p, mt) in existing_paths.items() if k.startswith("mem:global:")
@@ -197,13 +220,13 @@ def maybe_auto_sync(
         proj_existing = {
             _norm_path(p): mt for k, (p, mt) in existing_paths.items() if k.startswith(proj_prefix)
         }
-        mem_dir = Path(root) / ".rotless" / "memories"
+        mem_dir = resolve_project_memories_dir(Path(root))
         if _dir_needs_sync(mem_dir, proj_existing, max_files=200, max_bytes=65536):
             run_sync(cfg, scope="memory", warn=warn)
             return True
 
     if current_trusted and git_ctx is not None:
-        mem_dir = git_ctx[0] / ".rotless" / "memories"
+        mem_dir = resolve_project_memories_dir(git_ctx[0])
         cur_prefix = f"mem:proj:{sha256_text(str(git_ctx[0].resolve()))[:8]}:"
         cur_existing = {
             _norm_path(p): mt for k, (p, mt) in existing_paths.items() if k.startswith(cur_prefix)

@@ -8,8 +8,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from .anchors import normalize_anchors, normalize_priority
 from .config import RotlessConfig
-from .fs_atomic import safe_iter_markdown, sha256_text
+from .fs_atomic import resolve_project_memories_dir, safe_iter_markdown, sha256_text
 from .models import ChunkSpec, DocSpec
 from .text_utils import (
     chunk_text,
@@ -84,12 +85,15 @@ def load_memory_file(
     else:
         doc_id = f"mem:global:{card_id}"
 
-    title = strip_invisible_unicode(str(meta.get("title") or derive_title(clean_body, fpath.stem))).strip()
+    raw_title = str(meta.get("title") or derive_title(clean_body, fpath.stem))
+    title = strip_invisible_unicode(redact_secrets(raw_title)).strip()
     tags = normalize_tags(meta.get("tags") or [])
     if not tags:
         tags = ["memory"]
     updated_at = str(meta.get("updated_at") or meta.get("created_at") or _iso_from_ts(mtime))
     status = str(meta.get("status") or "stable").strip().lower() or "stable"
+    anchors = normalize_anchors(meta.get("anchors") or [])
+    priority = normalize_priority(meta.get("priority"))
 
     return DocSpec(
         doc_id=doc_id,
@@ -117,6 +121,8 @@ def load_memory_file(
         superseded_by=str(meta.get("superseded_by") or "").strip(),
         stale_after=str(meta.get("stale_after") or "").strip(),
         verified_at=str(meta.get("verified_at") or "").strip(),
+        anchors=anchors,
+        priority=priority,
     )
 
 
@@ -216,8 +222,8 @@ def collect_memories(
             missing_projects.append(proj_root_str)
             continue
 
-        mem_dir = proj_root / ".rotless" / "memories"
-        if not mem_dir.is_dir():
+        mem_dir = resolve_project_memories_dir(proj_root)
+        if mem_dir is None:
             continue
         p_docs, p_ids, p_skip = _scan_memory_dir(
             mem_dir,
@@ -249,8 +255,8 @@ def collect_protected_source_sessions(
     for proj in trusted_projects:
         root = str(proj.get("project_root") or "")
         if root:
-            cand = Path(root) / ".rotless" / "memories"
-            if cand.is_dir():
+            cand = resolve_project_memories_dir(Path(root))
+            if cand is not None:
                 dirs.append(cand)
 
     for mem_dir in dirs:

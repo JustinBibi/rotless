@@ -37,7 +37,10 @@ _KV_SECRET_RE = re.compile(
     r"(\s*[:=]\s*)(['\"]?)([^\s'\"\n;,}]{8,})\4"
 )
 _URI_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:\s/@]+:)[^@\s/]+(@)")
-_LOCAL_ABS_PATH_RE = re.compile(r"(?:^|[\s\"'(`])(?:/Users/|/home/|C:\\Users\\)[A-Za-z0-9._-]+")
+_LOCAL_ABS_PATH_RE = re.compile(
+    r"(?:^|[\s\"'(`=:,\[]|file://)(?:/Users/|/home/|[A-Za-z]:[/\\]Users[/\\])[A-Za-z0-9._-]+",
+    re.IGNORECASE,
+)
 
 _INVISIBLE_CTRL_RE = re.compile(
     r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f"
@@ -57,6 +60,8 @@ _KNOWN_FM_ORDER = [
     "title",
     "type",
     "tags",
+    "priority",
+    "anchors",
     "status",
     "superseded_by",
     "stale_after",
@@ -456,6 +461,20 @@ def derive_title(content: str, fallback: str = "untitled") -> str:
         if s:
             return s[:80]
     return fallback
+
+
+def parse_json_str_list(val: Any) -> list[str]:
+    """Parse a JSON list string or Python list into a list of strings."""
+    if isinstance(val, list):
+        return [str(x) for x in val]
+    if isinstance(val, str) and val.strip():
+        try:
+            parsed = json.loads(val)
+            if isinstance(parsed, list):
+                return [str(x) for x in parsed]
+        except ValueError:
+            pass
+    return []
 
 
 def slugify(text: str) -> str:

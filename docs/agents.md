@@ -14,6 +14,7 @@
 ### Safety Guarantees During `rotless init`
 
 - **Dry-run preview**: `rotless init --dry-run` prints every file that would be touched without writing anything.
+- **Idempotent template refresh**: Re-running `rotless init` after upgrading `rotless` updates outdated `SKILL.md` and `.cursor/rules/rotless.mdc` templates in-place without rewriting existing hooks or creating redundant `.bak` files.
 - **Private `.bak` backups**: Existing JSON files are backed up with `0600` permissions before modification.
 - **JSONC preservation**: If a config file contains comments or trailing commas that fail strict JSON parsing, `rotless` refuses to overwrite it (`status = "manual_required"`) and prints a copy-pasteable snippet instead.
 - **No `$PWD` shell interpolation**: Generated hook commands invoke `<rotless_bin> warmup --format <fmt>` directly; `warmup` reads `cwd` from hook stdin JSON or `os.getcwd()` inside Python.

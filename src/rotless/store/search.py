@@ -6,8 +6,9 @@ import json
 import sqlite3
 from typing import Any
 
+from ..anchors import normalize_anchors, normalize_priority
 from ..models import DocSpec
-from ..text_utils import build_fts_queries, is_stale, normalize_tags, tokenize_for_fts
+from ..text_utils import build_fts_queries, is_stale, normalize_tags, parse_json_str_list, tokenize_for_fts
 
 DEMOTED_STATUSES = frozenset({"deprecated", "superseded", "archived"})
 DEMOTED_WEIGHT = 0.4
@@ -40,14 +41,17 @@ def upsert_document(conn: sqlite3.Connection, doc: DocSpec) -> None:
     """Insert or update a document via ON CONFLICT DO UPDATE and rebuild its FTS5 chunks."""
     conn.execute("DELETE FROM chunks WHERE doc_id = ?", (doc.doc_id,))
     tags_json = json.dumps(normalize_tags(doc.tags), ensure_ascii=False)
+    anchors_json = json.dumps(normalize_anchors(doc.anchors), ensure_ascii=False)
+    priority = normalize_priority(doc.priority)
     conn.execute(
         """
         INSERT INTO documents(
             doc_id, card_id, scope, origin, project_root, repo_key,
             source, title, path, tags, source_session, source_ref,
-            mtime, content_hash, updated_at, status, superseded_by, stale_after, verified_at
+            mtime, content_hash, updated_at, status, superseded_by, stale_after, verified_at,
+            anchors, priority
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(doc_id) DO UPDATE SET
             card_id=excluded.card_id,
             scope=excluded.scope,
@@ -66,7 +70,9 @@ def upsert_document(conn: sqlite3.Connection, doc: DocSpec) -> None:
             status=excluded.status,
             superseded_by=excluded.superseded_by,
             stale_after=excluded.stale_after,
-            verified_at=excluded.verified_at
+            verified_at=excluded.verified_at,
+            anchors=excluded.anchors,
+            priority=excluded.priority
         """,
         (
             doc.doc_id,
@@ -88,6 +94,8 @@ def upsert_document(conn: sqlite3.Connection, doc: DocSpec) -> None:
             doc.superseded_by or "",
             doc.stale_after or "",
             doc.verified_at or "",
+            anchors_json,
+            priority,
         ),
     )
 
@@ -118,10 +126,10 @@ def _tags_match(doc_tags_json: str, required_tags: list[str]) -> bool:
 
 
 def _build_hit(doc_row: sqlite3.Row, chunk_row: sqlite3.Row | None, score: float, match_type: str) -> dict[str, Any]:
-    try:
-        tags_list = json.loads(doc_row["tags"])
-    except ValueError:
-        tags_list = []
+    row_keys = set(doc_row.keys())
+    tags_list = parse_json_str_list(doc_row["tags"])
+    anchors_list = normalize_anchors(parse_json_str_list(doc_row["anchors"])) if "anchors" in row_keys else []
+    priority = normalize_priority(doc_row["priority"]) if "priority" in row_keys else "normal"
     stale_after = str(doc_row["stale_after"] or "")
     return {
         "doc_id": doc_row["doc_id"],
@@ -134,6 +142,8 @@ def _build_hit(doc_row: sqlite3.Row, chunk_row: sqlite3.Row | None, score: float
         "title": doc_row["title"],
         "path": doc_row["path"],
         "tags": tags_list,
+        "anchors": anchors_list,
+        "priority": priority,
         "source_session": doc_row["source_session"],
         "source_ref": doc_row["source_ref"],
         "updated_at": doc_row["updated_at"],
@@ -355,9 +365,10 @@ def resolve_document(conn: sqlite3.Connection, target: str) -> sqlite3.Row | Non
         row = conn.execute(sql, (param,)).fetchone()
         if row is not None:
             return row
+    escaped = clean.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     rows = conn.execute(
-        "SELECT * FROM documents WHERE doc_id LIKE ? OR card_id LIKE ? LIMIT 5",
-        (f"%{clean}%", f"%{clean}%"),
+        "SELECT * FROM documents WHERE doc_id LIKE ? ESCAPE '\\' OR card_id LIKE ? ESCAPE '\\' LIMIT 5",
+        (f"%{escaped}%", f"%{escaped}%"),
     ).fetchall()
     return rows[0] if len(rows) == 1 else None
 
