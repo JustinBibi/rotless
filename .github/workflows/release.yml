@@ -20,6 +20,7 @@ jobs:
         uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           python-version: "3.11"
+          enable-cache: false
 
       - name: Verify version consistency and zero dependencies
         run: |
@@ -80,9 +81,52 @@ jobs:
         uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           python-version: "3.11"
+          enable-cache: false
 
       - name: Build distributions
         run: uv build
 
       - name: Publish to PyPI via Trusted Publishing
         run: uv publish --trusted-publishing always
+
+  github-release:
+    needs: publish-pypi
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Create GitHub Release from CHANGELOG
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          VER="${TAG#v}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists."
+            exit 0
+          fi
+          python3 - "$VER" <<'PY'
+          import sys
+          ver = sys.argv[1]
+          lines = open("CHANGELOG.md", encoding="utf-8").read().splitlines()
+          out, active = [], False
+          for line in lines:
+              if line.startswith(f"## {ver} "):
+                  active = True
+                  continue
+              if active and line.startswith("## "):
+                  break
+              if active:
+                  out.append(line)
+          with open("/tmp/release_notes.md", "w", encoding="utf-8") as fh:
+              fh.write("\n".join(out).strip())
+          PY
+          if [ -s /tmp/release_notes.md ]; then
+            gh release create "$TAG" --title "rotless $TAG" --notes-file /tmp/release_notes.md
+          else
+            gh release create "$TAG" --title "rotless $TAG" --generate-notes
+          fi
