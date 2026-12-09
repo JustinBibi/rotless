@@ -357,12 +357,12 @@ def test_promote_card_redacts_secret_in_aliases(
     cfg: RotlessConfig,
     fake_git_repo: Path,
 ) -> None:
-    secret_tok = "ghp_1234567890abcdef123456"
+    synthetic_tok = "ghp_" + "a" * 20
     card = add_card(cfg, "Safe global body.", title="Alias Leak Test", tags="ci", aliases="safe-alias")
     card_path = Path(card["path"])
     raw_text = card_path.read_text(encoding="utf-8")
     # Simulate a hand-edited global card containing an unredacted secret in aliases.
-    card_path.write_text(raw_text.replace("safe-alias", secret_tok), encoding="utf-8")
+    card_path.write_text(raw_text.replace("safe-alias", synthetic_tok), encoding="utf-8")
 
     with pytest.raises(ValueError, match="Refusing promote"):
         promote_card(cfg, card["card_id"], cwd=fake_git_repo, apply=True)
@@ -370,7 +370,7 @@ def test_promote_card_redacts_secret_in_aliases(
     prom = promote_card(cfg, card["card_id"], cwd=fake_git_repo, allow_redacted=True, apply=True)
     assert prom["applied"] is True
     promoted_text = Path(prom["target_path"]).read_text(encoding="utf-8")
-    assert secret_tok not in promoted_text
+    assert synthetic_tok not in promoted_text
     prom_meta, _ = parse_frontmatter(promoted_text)
     assert prom_meta["aliases"] == ["[REDACTED]"]
 
@@ -379,28 +379,28 @@ def test_zero_width_obfuscated_secret_blocked_and_redacted(
     cfg: RotlessConfig,
     fake_git_repo: Path,
 ) -> None:
-    obf_secret = "ghp_\u200b1234567890abcdef123456"
-    plain_secret = "ghp_1234567890abcdef123456"
+    obf_tok = "ghp_\u200b" + "a" * 20
+    plain_tok = "ghp_" + "a" * 20
     obf_path = "/Users/\u200balice/private.env"
 
     with pytest.raises(ValueError, match="Refusing direct check"):
-        assert_project_card_safe({"title": "ok"}, f"Token: {obf_secret}", fake_git_repo, action="direct check")
+        assert_project_card_safe({"title": "ok"}, f"Token: {obf_tok}", fake_git_repo, action="direct check")
     with pytest.raises(ValueError, match="Refusing --local write"):
-        add_card(cfg, f"Token: {obf_secret}", local=True, cwd=fake_git_repo)
+        add_card(cfg, f"Token: {obf_tok}", local=True, cwd=fake_git_repo)
     with pytest.raises(ValueError, match="Refusing --local write"):
         add_card(cfg, f"Read {obf_path}", local=True, cwd=fake_git_repo)
 
     # Global add must strip invisible chars BEFORE redaction so the secret is never reconstructed unredacted.
-    global_card = add_card(cfg, f"Token: {obf_secret}", title="ZW Redaction Test", tags="sec")
+    global_card = add_card(cfg, f"Token: {obf_tok}", title="ZW Redaction Test", tags="sec")
     saved = Path(global_card["path"]).read_text(encoding="utf-8")
-    assert plain_secret not in saved
+    assert plain_tok not in saved
     assert "\u200b" not in saved
     assert "[REDACTED]" in saved
 
     # Editing a global card with an obfuscated secret must also redact after stripping invisible chars.
-    edit_card(cfg, global_card["card_id"], content=f"Updated token: {obf_secret}")
+    edit_card(cfg, global_card["card_id"], content=f"Updated token: {obf_tok}")
     edited = Path(global_card["path"]).read_text(encoding="utf-8")
-    assert plain_secret not in edited
+    assert plain_tok not in edited
     assert "\u200b" not in edited
     assert "[REDACTED]" in edited
 
