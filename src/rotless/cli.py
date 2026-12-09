@@ -51,6 +51,113 @@ def _cmd_init(args: argparse.Namespace) -> int:
         return 2
 
 
+def _cmd_import(args: argparse.Namespace) -> int:
+    import json
+
+    from .migrate import run_import
+
+    cfg = load_config(args.home)
+    try:
+        res = run_import(
+            cfg,
+            args.file,
+            split_level=args.split_level,
+            local=args.local,
+            global_vault=args.global_vault,
+            tags=args.tags,
+            card_type=args.type,
+            priority=args.priority,
+            verified=args.verified,
+            force=args.force,
+            allow_redacted=args.allow_redacted,
+            apply=args.apply,
+        )
+    except (ValueError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    if res.get("notice"):
+        print(f"[rotless] {res['notice']}", file=sys.stderr)
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    mode_tag = "[applied]" if res["applied"] else "[dry-run]"
+    c = res["counts"]
+    print(
+        f"rotless import {mode_tag} {res['source_file']} -> {res['target_origin']}: "
+        f"create={c['create']}, skip_duplicate={c['skip_duplicate']}, "
+        f"blocked_unsafe={c['blocked_unsafe']}, skip_empty={c['skip_empty']}"
+    )
+    for item in res["items"]:
+        print(f"  - [{item['action']}] {item['title']} ({item['char_count']} chars): {item['reason']}")
+    if not res["applied"] and c["create"] > 0:
+        print("\nPass --apply to write imported cards.")
+    return 0
+
+
+def _cmd_export(args: argparse.Namespace) -> int:
+    import json
+
+    from .fs_atomic import CASConflictError
+    from .migrate import run_export
+
+    cfg = load_config(args.home)
+    try:
+        res = run_export(
+            cfg,
+            fmt=args.format,
+            output_path=args.output,
+            append=args.append,
+            replace=args.replace,
+            verified_only=args.verified_only,
+            include_global=args.include_global,
+            max_chars=args.max_chars,
+        )
+    except (ValueError, OSError, CASConflictError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    if res.get("untrusted_notice"):
+        print(res["untrusted_notice"], file=sys.stderr)
+    if res["skipped_unsafe"] > 0:
+        print(
+            f"[rotless] WARN: skipped {res['skipped_unsafe']} unsafe card(s) containing secrets or workstation paths.",
+            file=sys.stderr,
+        )
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    if args.output:
+        print(
+            f"Exported {res['exported_count']} card(s) ({res['char_count']} chars) "
+            f"[{res['mode']}] -> {res['output_path']}"
+        )
+        return 0
+    sys.stdout.write(res["content"])
+    return 0
+
+
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    import json
+
+    from .mcp_server import build_mcp_config, serve_stdio
+
+    if args.print_config:
+        print(
+            json.dumps(
+                build_mcp_config(read_only=args.read_only, cwd=args.cwd, home=args.home or None),
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    cfg = load_config(args.home, quiet=True)
+    default_cwd = Path(args.cwd).expanduser() if args.cwd else None
+    return serve_stdio(cfg, read_only=args.read_only, default_cwd=default_cwd)
+
+
 def _cmd_sync(args: argparse.Namespace) -> int:
     from .sync import run_sync
 
@@ -82,6 +189,7 @@ def _cmd_add(args: argparse.Namespace) -> int:
             cfg,
             raw_content,
             tags=args.tags or "",
+            aliases=args.aliases or "",
             title=args.title,
             card_type=args.type,
             priority=args.priority,
@@ -119,17 +227,25 @@ def _cmd_search(args: argparse.Namespace) -> int:
     import time
 
     from .fs_atomic import find_git_context, sha256_text
-    from .store import connect_ro, expand_doc_context, search_by_tags, search_fts
+    from .store import connect_ro, expand_doc_context, search_filtered, search_fts
     from .sync import maybe_auto_sync
-    from .text_utils import fence_untrusted, normalize_tags
+    from .text_utils import fence_untrusted, normalize_tags, parse_since_cutoff
 
     t0 = time.monotonic()
     cfg = load_config(args.home)
     query = (args.query_pos or args.query or "").strip()
     req_tags = normalize_tags(args.tags or "")
-    if not query and not req_tags:
-        print("Error: provide a search query or --tags", file=sys.stderr)
+    has_filters = any([req_tags, args.type, args.status, args.origin, args.since])
+    if not query and not has_filters:
+        print("Error: provide a search query or at least one filter (--tags/--type/--status/--origin/--since)", file=sys.stderr)
         return 2
+
+    if args.since:
+        try:
+            parse_since_cutoff(args.since)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
 
     if not args.no_sync:
         sync_scope = "all" if args.scope in ("all", "session") else "memory"
@@ -143,8 +259,21 @@ def _cmd_search(args: argparse.Namespace) -> int:
         hits: list[dict[str, Any]] = []
     else:
         try:
+            filter_kw = {
+                "card_type": args.type or None,
+                "status": args.status or None,
+                "origin": args.origin or None,
+                "since": args.since or None,
+            }
             if not query:
-                hits = search_by_tags(conn, args.scope, req_tags, limit=args.limit, current_repo_key=repo_key)
+                hits = search_filtered(
+                    conn,
+                    scope=args.scope,
+                    tags=req_tags,
+                    limit=args.limit,
+                    current_repo_key=repo_key,
+                    **filter_kw,
+                )
             else:
                 hits = search_fts(
                     conn,
@@ -154,10 +283,14 @@ def _cmd_search(args: argparse.Namespace) -> int:
                     limit=args.limit,
                     current_repo_key=repo_key,
                     collapse_docs=not args.all_chunks,
+                    **filter_kw,
                 )
             if args.expand:
                 for hit in hits:
                     hit["expanded_text"] = expand_doc_context(conn, hit["doc_id"], hit.get("chunk_idx", 0))
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
         finally:
             conn.close()
 
@@ -180,6 +313,8 @@ def _cmd_search(args: argparse.Namespace) -> int:
         badge_str = f" [{' | '.join(badges)}]" if badges else ""
         print(f"\n[{idx}] ({h['scope']}/{h['origin']}) {h['title']}{badge_str} | score={h['score']}")
         print(f"    id: {h['doc_id']} | tags: {tags_str}")
+        if h.get("aliases"):
+            print(f"    aliases: {', '.join(h['aliases'])}")
         if h["source_session"]:
             print(f"    session: {h['source_session']}")
         body = h.get("expanded_text") or h.get("text") or ""
@@ -332,6 +467,63 @@ def _emit_lint_structured(
             print(gh)
         return 0 if report["is_healthy"] else 1
     return None
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    import json
+
+    from .doctor import fix_doctor_issues, run_doctor
+
+    if args.apply and not args.fix:
+        print("Error: --apply requires --fix.", file=sys.stderr)
+        return 2
+
+    cfg = load_config(args.home, quiet=True)
+    if args.fix:
+        try:
+            res = fix_doctor_issues(cfg, apply=args.apply)
+        except (ValueError, OSError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        for warning in res.get("warnings") or []:
+            _warn(str(warning))
+        rep = res["report"]
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if rep["fail_count"] == 0 else 1
+        mode_tag = "[applied]" if res["applied"] else "[dry-run]"
+        print(f"rotless doctor --fix {mode_tag}: fixes={res['fix_count']}")
+        for fix in res["fixes"]:
+            kind = fix["kind"]
+            if kind == "permission":
+                print(f"  - chmod {fix['from_mode']} -> {fix['to_mode']}: {fix['path']}")
+            elif kind == "prune_orphaned_project":
+                print(f"  - prune orphaned project: {fix['project_root']}")
+            else:
+                print(f"  - {kind}: {fix['path']}")
+        if not res["applied"] and res["fix_count"] > 0:
+            print("\nPass --apply to apply deterministic infrastructure fixes.")
+        for chk in rep["checks"]:
+            tag = chk["status"].upper()
+            print(f"[{tag}] {chk['id']}: {chk['summary']}")
+            if chk["status"] != "pass" and chk.get("remediation"):
+                print(f"       -> {chk['remediation']}")
+        return 0 if rep["fail_count"] == 0 else 1
+
+    rep = run_doctor(cfg)
+    if args.json:
+        print(json.dumps(rep, ensure_ascii=False, indent=2))
+        return 0 if rep["fail_count"] == 0 else 1
+
+    print(
+        f"rotless doctor: pass={rep['pass_count']}, warn={rep['warn_count']}, fail={rep['fail_count']}"
+    )
+    for chk in rep["checks"]:
+        tag = chk["status"].upper()
+        print(f"  [{tag}] {chk['id']}: {chk['summary']}")
+        if chk["status"] != "pass" and chk.get("remediation"):
+            print(f"         -> {chk['remediation']}")
+    return 0 if rep["fail_count"] == 0 else 1
 
 
 def _cmd_lint(args: argparse.Namespace) -> int:
@@ -541,6 +733,7 @@ def _cmd_handoff(args: argparse.Namespace) -> int:
 
 def _cmd_show(args: argparse.Namespace) -> int:
     from .store import connect_ro, resolve_document
+    from .text_utils import normalize_aliases, parse_frontmatter, parse_json_str_list
 
     cfg = load_config(args.home)
     conn = connect_ro(cfg.db_path, busy_timeout_ms=500)
@@ -552,15 +745,26 @@ def _cmd_show(args: argparse.Namespace) -> int:
         if row is None:
             print(f"Not found: {args.id}", file=sys.stderr)
             return 1
+        row_keys = set(row.keys())
+        aliases = normalize_aliases(parse_json_str_list(row["aliases"])) if "aliases" in row_keys else []
         p = Path(str(row["path"]))
         if str(row["scope"]) == "memory" and p.is_file() and not p.is_symlink():
-            print(p.read_text(encoding="utf-8"))
+            raw = p.read_text(encoding="utf-8")
+            meta, _ = parse_frontmatter(raw)
+            if "aliases" in meta:
+                aliases = normalize_aliases(meta.get("aliases"))
+            print(raw.rstrip())
+            if aliases:
+                print(f"\nAliases: {', '.join(aliases)}")
             return 0
         chunks = conn.execute(
             "SELECT raw_text FROM chunks WHERE doc_id = ? ORDER BY chunk_idx ASC",
             (row["doc_id"],),
         ).fetchall()
-        print(f"# {row['title']} ({row['doc_id']})\n")
+        print(f"# {row['title']} ({row['doc_id']})")
+        if aliases:
+            print(f"Aliases: {', '.join(aliases)}")
+        print("")
         print("\n---\n".join(str(c["raw_text"]) for c in chunks))
         return 0
     finally:
@@ -618,6 +822,9 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             tags=args.tags,
             add_tags=args.add_tag,
             remove_tags=args.remove_tag,
+            aliases=args.aliases,
+            add_aliases=args.add_alias,
+            remove_aliases=args.remove_alias,
             card_type=args.type,
             priority=args.priority,
             anchors=args.anchors,
@@ -741,8 +948,8 @@ def build_parser() -> argparse.ArgumentParser:
     epilog = (
         "Command groups:\n"
         "  Core:             init, review, add (create), search, handoff, status (stats)\n"
-        "  Hygiene & Trust:  lint, verify, edit, archive, supersede, promote, trust, untrust, show (get), ls (list), rm (delete)\n"
-        "  Hook & Indexing:  warmup, sync"
+        "  Hygiene & Trust:  lint, doctor, verify, edit, archive, supersede, promote, trust, untrust, show (get), ls (list), rm (delete)\n"
+        "  Hook & Indexing:  warmup, sync, import, export, mcp"
     )
     p = argparse.ArgumentParser(
         prog="rotless",
@@ -791,6 +998,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_add = sub.add_parser("add", aliases=["create"], help="Add a verified memory card to global or --local vault.")
     s_add.add_argument("content", help="Markdown content or '-' for stdin.")
     s_add.add_argument("--tags", default="")
+    s_add.add_argument("--aliases", default="", help="Comma-separated search aliases (indexed with tag weight).")
     s_add.add_argument("--title", default="")
     s_add.add_argument("--type", default="learning")
     s_add.add_argument("--priority", choices=_PRIORITY_CHOICES, default="normal")
@@ -812,6 +1020,20 @@ def build_parser() -> argparse.ArgumentParser:
     s_search.add_argument("-q", "--query", default="", help="Alias for positional search query.")
     s_search.add_argument("--scope", choices=["memory", "session", "all"], default="all")
     s_search.add_argument("--tags", default="")
+    s_search.add_argument("--type", default="", help="Filter by card type (e.g. pitfall, rule) or session source.")
+    s_search.add_argument(
+        "--status",
+        choices=["stable", "superseded", "deprecated", "archived"],
+        default="",
+        help="Filter by document status.",
+    )
+    s_search.add_argument(
+        "--origin",
+        choices=["local", "project", "global"],
+        default="",
+        help="Filter by origin (local/project or global).",
+    )
+    s_search.add_argument("--since", default="", help="Filter updated_at >= relative (7d/24h/2w) or ISO date.")
     s_search.add_argument("-l", "--limit", type=int, default=10)
     s_search.add_argument("--expand", action="store_true")
     s_search.add_argument("--all-chunks", action="store_true", help="Show all matching chunks instead of collapsing per doc.")
@@ -863,6 +1085,15 @@ def build_parser() -> argparse.ArgumentParser:
     s_lint.add_argument("--format", choices=["text", "json", "github"], default="text")
     s_lint.add_argument("--json", action="store_true")
     s_lint.set_defaults(func=_cmd_lint)
+
+    s_doc = sub.add_parser(
+        "doctor",
+        help="Run read-only diagnostics on config, permissions, SQLite/FTS5, projects, and agent hooks.",
+    )
+    s_doc.add_argument("--fix", action="store_true", help="Preview deterministic infrastructure fixes (pass --apply to write).")
+    s_doc.add_argument("--apply", action="store_true", help="Apply fixes planned by --fix.")
+    s_doc.add_argument("--json", action="store_true")
+    s_doc.set_defaults(func=_cmd_doctor)
 
     s_ver = sub.add_parser("verify", help="Refresh verified_at timestamp on a memory card via CAS.")
     s_ver.add_argument("id")
@@ -925,6 +1156,9 @@ def build_parser() -> argparse.ArgumentParser:
     s_edit.add_argument("--tags", default=None)
     s_edit.add_argument("--add-tag", default=None)
     s_edit.add_argument("--remove-tag", default=None)
+    s_edit.add_argument("--aliases", default=None)
+    s_edit.add_argument("--add-alias", default=None)
+    s_edit.add_argument("--remove-alias", default=None)
     s_edit.add_argument("--type", default=None)
     s_edit.add_argument("--priority", choices=_PRIORITY_CHOICES, default=None)
     s_edit.add_argument("--anchors", default=None)
@@ -963,6 +1197,40 @@ def build_parser() -> argparse.ArgumentParser:
     s_sync.add_argument("--force", action="store_true")
     s_sync.add_argument("--json", action="store_true")
     s_sync.set_defaults(func=_cmd_sync)
+
+    s_imp = sub.add_parser("import", help="Import CLAUDE.md/AGENTS.md/.cursorrules into memory cards (dry-run by default).")
+    s_imp.add_argument("file", help="Path to Markdown/MDC rule file.")
+    s_imp.add_argument("--split-level", type=int, choices=[2, 3], default=2)
+    imp_origin = s_imp.add_mutually_exclusive_group()
+    imp_origin.add_argument("--local", action="store_true", help="Import into <repo>/.rotless/memories/.")
+    imp_origin.add_argument("--global", dest="global_vault", action="store_true", help="Import into global vault.")
+    s_imp.add_argument("--tags", default="")
+    s_imp.add_argument("--type", default="rule")
+    s_imp.add_argument("--priority", choices=_PRIORITY_CHOICES, default="normal")
+    s_imp.add_argument("--verified", action="store_true")
+    s_imp.add_argument("--force", action="store_true", help="Import even if similar active card exists.")
+    s_imp.add_argument("--allow-redacted", action="store_true", help="Redact secrets/paths instead of blocking local import.")
+    s_imp.add_argument("--apply", action="store_true", help="Write imported cards to disk and SQLite.")
+    s_imp.add_argument("--json", action="store_true")
+    s_imp.set_defaults(func=_cmd_import)
+
+    s_exp = sub.add_parser("export", help="Export active safe cards into fenced Markdown for AGENTS.md/CLAUDE.md.")
+    s_exp.add_argument("--format", choices=["agents-md", "claude-md", "markdown"], default="agents-md")
+    s_exp.add_argument("-o", "--output", default=None, help="Output file path (default: stdout).")
+    exp_mode = s_exp.add_mutually_exclusive_group()
+    exp_mode.add_argument("--append", action="store_true", help="Append fenced block to existing unfenced file.")
+    exp_mode.add_argument("--replace", action="store_true", help="Overwrite existing file with fenced export.")
+    s_exp.add_argument("--verified-only", action="store_true")
+    s_exp.add_argument("--include-global", action="store_true")
+    s_exp.add_argument("--max-chars", type=int, default=None)
+    s_exp.add_argument("--json", action="store_true")
+    s_exp.set_defaults(func=_cmd_export)
+
+    s_mcp = sub.add_parser("mcp", help="Run zero-dependency stdio MCP server (or --print-config).")
+    s_mcp.add_argument("--read-only", action="store_true", help="Expose only the 5 read-only MCP tools.")
+    s_mcp.add_argument("--cwd", default=None, help="Default working directory for MCP tool calls.")
+    s_mcp.add_argument("--print-config", action="store_true", help="Print copy-pasteable mcpServers JSON.")
+    s_mcp.set_defaults(func=_cmd_mcp)
 
     return p
 

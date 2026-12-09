@@ -17,7 +17,14 @@ from rotless.fs_atomic import file_lock
 from rotless.lint import run_lint
 from rotless.store import connect_ro, search_fts
 from rotless.text_utils import parse_frontmatter
-from rotless.vault import add_card, archive_card, edit_card, promote_card
+from rotless.vault import (
+    add_card,
+    archive_card,
+    assert_project_card_safe,
+    edit_card,
+    promote_card,
+    supersede_card,
+)
 from rotless.warmup import run_warmup
 
 
@@ -288,3 +295,140 @@ def test_archive_and_unarchive_lifecycle_and_promote_anchors(
     prom_meta, _ = parse_frontmatter(Path(prom["target_path"]).read_text(encoding="utf-8"))
     assert prom_meta["priority"] == "high"
     assert prom_meta["anchors"] == ["src/core.py"]
+
+
+def test_aliases_add_edit_show_and_local_fail_closed(
+    cfg: RotlessConfig,
+    fake_git_repo: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    rc_add = main(
+        [
+            "--home",
+            str(cfg.data_dir),
+            "add",
+            "Restart worker pool after OOM events.",
+            "--title",
+            "Worker OOM recovery",
+            "--aliases",
+            "oom-kill, exit-137, OOM-KILL",
+            "--tags",
+            "runtime",
+            "--json",
+        ]
+    )
+    assert rc_add == 0
+    added = json.loads(capsys.readouterr().out)
+    assert added["aliases"] == ["oom-kill", "exit-137"]
+
+    rc_edit = main(
+        [
+            "--home",
+            str(cfg.data_dir),
+            "edit",
+            added["card_id"],
+            "--add-alias",
+            "sigkill",
+            "--remove-alias",
+            "exit-137",
+            "--json",
+        ]
+    )
+    assert rc_edit == 0
+    edited = json.loads(capsys.readouterr().out)
+    assert edited["aliases"] == ["oom-kill", "sigkill"]
+
+    assert main(["--home", str(cfg.data_dir), "show", added["card_id"]]) == 0
+    shown = capsys.readouterr().out
+    assert "Aliases: oom-kill, sigkill" in shown
+
+    # Local add must fail closed if aliases contain a secret or workstation path.
+    with pytest.raises(ValueError, match="Refusing --local write"):
+        add_card(
+            cfg,
+            "Safe body text.",
+            aliases="sk-proj-abcdefghijklmnop12345",
+            local=True,
+            cwd=fake_git_repo,
+        )
+
+
+def test_promote_card_redacts_secret_in_aliases(
+    cfg: RotlessConfig,
+    fake_git_repo: Path,
+) -> None:
+    secret_tok = "ghp_1234567890abcdef123456"
+    card = add_card(cfg, "Safe global body.", title="Alias Leak Test", tags="ci", aliases="safe-alias")
+    card_path = Path(card["path"])
+    raw_text = card_path.read_text(encoding="utf-8")
+    # Simulate a hand-edited global card containing an unredacted secret in aliases.
+    card_path.write_text(raw_text.replace("safe-alias", secret_tok), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Refusing promote"):
+        promote_card(cfg, card["card_id"], cwd=fake_git_repo, apply=True)
+
+    prom = promote_card(cfg, card["card_id"], cwd=fake_git_repo, allow_redacted=True, apply=True)
+    assert prom["applied"] is True
+    promoted_text = Path(prom["target_path"]).read_text(encoding="utf-8")
+    assert secret_tok not in promoted_text
+    prom_meta, _ = parse_frontmatter(promoted_text)
+    assert prom_meta["aliases"] == ["[REDACTED]"]
+
+
+def test_zero_width_obfuscated_secret_blocked_and_redacted(
+    cfg: RotlessConfig,
+    fake_git_repo: Path,
+) -> None:
+    obf_secret = "ghp_\u200b1234567890abcdef123456"
+    plain_secret = "ghp_1234567890abcdef123456"
+    obf_path = "/Users/\u200balice/private.env"
+
+    with pytest.raises(ValueError, match="Refusing direct check"):
+        assert_project_card_safe({"title": "ok"}, f"Token: {obf_secret}", fake_git_repo, action="direct check")
+    with pytest.raises(ValueError, match="Refusing --local write"):
+        add_card(cfg, f"Token: {obf_secret}", local=True, cwd=fake_git_repo)
+    with pytest.raises(ValueError, match="Refusing --local write"):
+        add_card(cfg, f"Read {obf_path}", local=True, cwd=fake_git_repo)
+
+    # Global add must strip invisible chars BEFORE redaction so the secret is never reconstructed unredacted.
+    global_card = add_card(cfg, f"Token: {obf_secret}", title="ZW Redaction Test", tags="sec")
+    saved = Path(global_card["path"]).read_text(encoding="utf-8")
+    assert plain_secret not in saved
+    assert "\u200b" not in saved
+    assert "[REDACTED]" in saved
+
+    # Editing a global card with an obfuscated secret must also redact after stripping invisible chars.
+    edit_card(cfg, global_card["card_id"], content=f"Updated token: {obf_secret}")
+    edited = Path(global_card["path"]).read_text(encoding="utf-8")
+    assert plain_secret not in edited
+    assert "\u200b" not in edited
+    assert "[REDACTED]" in edited
+
+
+def test_supersede_global_card_does_not_leak_project_tag(
+    cfg: RotlessConfig,
+    fake_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    card = add_card(
+        cfg,
+        "Original global advice.",
+        title="Global Advice",
+        tags="global,sqlite",
+        auto_project_tag=False,
+    )
+    monkeypatch.chdir(fake_git_repo)
+    res = supersede_card(
+        cfg,
+        card["card_id"],
+        new_content="Replacement global advice.",
+        title="Global Advice v2",
+        cwd=fake_git_repo,
+        apply=True,
+    )
+    assert res["applied"] is True
+    created = res["created_card"]
+    assert created is not None
+    assert created["origin"] == "global"
+    new_meta, _ = parse_frontmatter(Path(created["path"]).read_text(encoding="utf-8"))
+    assert all(not str(t).lower().startswith("project:") for t in new_meta["tags"])

@@ -122,14 +122,15 @@ See [benchmarks/README.md](benchmarks/README.md) for metric definitions and hone
 ### Core
 - `rotless init [--dry-run] [--uninstall] [-y]` — Initialize local config, install or refresh Tier 1 agent hooks/skills, and run Day-0 session discovery.
 - `rotless review [--days 14] [--source <agent>] [--project [path]] [--mark <hash> --action ...] [--json]` — 30-second Top-5 memory inbox with smart supersede suggestions and non-interactive agent mark closure.
-- `rotless add "<content>" --tags ... [--priority pinned|high|normal|low] [--anchors "path[::sym]"] [--from-candidate <hash>] [--local] [--verified]` (alias `create`) — Create a card with duplicate detection and instant SQLite indexing.
-- `rotless search "<query>" [--scope memory|session|all] [--tags ...] [--all-chunks]` — Local FTS5 BM25 + CJK search (AND-first with OR fallback, collapsed per doc by default) and anti-rot demotion.
+- `rotless add "<content>" --tags ... [--aliases ...] [--priority pinned|high|normal|low] [--anchors "path[::sym]"] [--from-candidate <hash>] [--local] [--verified]` (alias `create`) — Create a card with duplicate detection and instant SQLite indexing.
+- `rotless search "[query]" [--scope memory|session|all] [--tags ...] [--type ...] [--status ...] [--origin local|project|global] [--since 7d] [--all-chunks]` — Local FTS5 BM25 + alias + CJK search (AND-first with OR fallback, collapsed per doc by default, SQL-filtered) and anti-rot demotion.
 - `rotless handoff {list|search|show}` — Read-only cross-agent session browser and hybrid summary renderer.
 - `rotless status` (alias `stats`) — Single-screen overview of memories, sessions, trusted repos, lint health, and agents.
 
 ### Hygiene & Trust
 - `rotless lint [--local] [--fix] [--apply] [--format text|json|github] [--json]` — Audit stale cards, drifted code anchors, leaked secrets, project workstation paths, broken `superseded_by` links, invisible Unicode, excessive `pinned` cards, and file permissions (exits `1` when unhealthy).
-- `rotless edit <id> [--title ...] [--add-tag ...] [--anchors ...] [--priority ...] [--verify]` — Edit a card via `$EDITOR` or non-interactive flags with CAS and instant SQLite sync.
+- `rotless doctor [--fix] [--apply] [--json]` — Read-only infrastructure diagnostics across `config.toml`, permissions/symlinks, SQLite `quick_check` & FTS5 consistency, orphaned trusted projects, Tier 1 hook binaries/templates, and session readability (`--fix --apply` repairs permissions, orphaned projects, and FTS5 sync).
+- `rotless edit <id> [--title ...] [--add-tag ...] [--add-alias ...] [--anchors ...] [--priority ...] [--verify]` — Edit a card via `$EDITOR` or non-interactive flags with CAS and instant SQLite sync.
 - `rotless archive <id> [--unarchive]` — Transition a card between `stable` and `archived` via CAS.
 - `rotless verify <id> [--stale-after DATE | --extend DAYS | --clear-stale]` — Refresh `verified_at` via CAS while guarding against silently clearing expired `stale_after` dates.
 - `rotless supersede <old_id> ["new text" | --by <new_id>] [--from-candidate <hash>] [--apply]` — Atomically mark an older card superseded using SHA-256 CAS.
@@ -137,8 +138,11 @@ See [benchmarks/README.md](benchmarks/README.md) for metric definitions and hone
 - `rotless trust [path] | --list` / `rotless untrust [path]` — Manage explicit trust for repository `.rotless/memories/` overlays.
 - `rotless show <id>` (`get`) / `rotless ls` (`list`) / `rotless rm <id>` (`delete`) — Inspect, list, or delete cards.
 
-### Agent Hook & Indexing
+### Agent Hook, Migration & MCP
 - `rotless warmup [--format text|claude-hook|codex-hook|agy-hook] [--git-diff | --no-git-diff] [--explain]` — Fast-path context-scored SessionStart warmup (`priority`, `type`, `cwd`/anchor relevance, fast drift badge, optional trusted-repo `--git-diff` boost).
+- `rotless mcp [--read-only] [--cwd PATH] [--print-config]` — Zero-dependency stdio JSON-RPC 2.0 MCP server (5 read-only tools + 3 guarded write tools; `--print-config` outputs `mcpServers` JSON).
+- `rotless import <file> [--split-level 2|3] [--local | --global] [--apply]` — Split static `CLAUDE.md`/`AGENTS.md`/`.cursorrules`/`.mdc` files into structured cards (dry-run by default, loop-immune against export markers).
+- `rotless export [--format agents-md|claude-md|markdown] [-o PATH] [--verified-only] [--include-global] [--max-chars N]` — Compile active safe cards into fenced `<!-- rotless:begin -->...<!-- rotless:end -->` Markdown (`stdout` by default; preserves surrounding hand-written text on `-o`).
 - `rotless sync [--scope memory|session|all] [--dry-run] [--force]` — Explicit incremental or full index rebuild.
 
 ---
@@ -148,4 +152,5 @@ See [benchmarks/README.md](benchmarks/README.md) for metric definitions and hone
 - [Agent Onboarding Guide (`llms.txt`)](llms.txt)
 - [Architecture & Anti-Rot Design](docs/architecture.md)
 - [Coding Agent Integrations](docs/agents.md)
+- [Roadmap](ROADMAP.md)
 - [Security Policy](SECURITY.md)

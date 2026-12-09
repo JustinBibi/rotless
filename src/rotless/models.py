@@ -43,6 +43,7 @@ class DocSpec:
     verified_at: str = ""
     anchors: list[str] = field(default_factory=list)
     priority: str = "normal"
+    aliases: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -117,3 +118,4 @@ class SearchHit:
     match_type: str
     anchors: list[str] = field(default_factory=list)
     priority: str = "normal"
+    aliases: list[str] = field(default_factory=list)

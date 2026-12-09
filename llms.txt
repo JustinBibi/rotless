@@ -43,12 +43,12 @@ uv tool install --upgrade git+https://github.com/JustinBibi/rotless.git && rotle
 
 | Intent | Command | Notes |
 | :--- | :--- | :--- |
-| **Recall past pitfalls or repo rules** | `rotless search "<query>" --scope memory --json` | Multi-term queries run `AND`-first with automatic `OR` fallback; collapses to best chunk per doc (pass `--all-chunks` to expand). |
-| **Filter by tags without query text** | `rotless search --tags "sqlite,python" --scope memory --json` | Exact tag match, ordered by `updated_at DESC`. |
-| **Inspect full card or session** | `rotless show <id_or_prefix>` | Works with full `doc_id`, `card_id` UUID, or unique prefix. |
-| **Save a personal cross-repo lesson** | `rotless add "<concise lesson>" --tags "global,python" [--priority high] [--anchors "src/a.py::fn"] [--from-candidate <hash>] --verified` | Tag `global` to include in `warmup` across all repos; omit `global` to scope automatically via `project:<repo>`. |
-| **Save a team-shared repo lesson** | `rotless add "<repo lesson>" --tags "ci,db" --anchors "src/a.py" --local --verified` | Writes to `<repo>/.rotless/memories/`. **Fail-closed**: refuses secrets or workstation paths (`/Users/...`). |
-| **Edit or archive an existing card** | `rotless edit <id> --title "..." [--add-anchor "..."] [--verify]` / `rotless archive <id> [--unarchive]` | CAS-protected in-place edits and instant SQLite upsert. Always pass at least one field flag (bare `rotless edit <id>` launches `$EDITOR`). Non-interactive edits without `--verify` preserve old `verified_at`. |
+| **Recall past pitfalls or repo rules** | `rotless search "<query>" --scope memory [--type pitfall] [--origin local] [--since 7d] --json` | Multi-term queries run `AND`-first with automatic `OR` fallback (including card `aliases` at `1.5x` weight); collapses per doc (`--all-chunks` to expand). |
+| **Filter metadata without query text** | `rotless search --tags "sqlite,python" [--type rule] [--status stable] [--origin local] [--since 7d] --json` | SQL-pushed filters ordered by `updated_at DESC`. |
+| **Inspect full card or session** | `rotless show <id_or_prefix>` | Works with full `doc_id`, `card_id` UUID, or unique prefix (displays `Aliases:` when set). |
+| **Save a personal cross-repo lesson** | `rotless add "<concise lesson>" --tags "global,python" [--aliases "alt1,alt2"] [--priority high] [--anchors "src/a.py::fn"] [--from-candidate <hash>] --verified` | Tag `global` to include in `warmup` across all repos; omit `global` to scope automatically via `project:<repo>`. |
+| **Save a team-shared repo lesson** | `rotless add "<repo lesson>" --tags "ci,db" --aliases "..." --anchors "src/a.py" --local --verified` | Writes to `<repo>/.rotless/memories/`. **Fail-closed**: refuses secrets or workstation paths (`/Users/...`). |
+| **Edit or archive an existing card** | `rotless edit <id> --title "..." [--add-alias "..."] [--add-anchor "..."] [--verify]` / `rotless archive <id> [--unarchive]` | CAS-protected in-place edits and instant SQLite upsert. Always pass at least one field flag (bare `rotless edit <id>` launches `$EDITOR`). Non-interactive edits without `--verify` preserve old `verified_at`. |
 | **Graduate personal card to repo** | `rotless promote <id>` then `rotless promote <id> --apply` | Dry-run preview by default. Moves card into `.rotless/memories/` (`--keep-global` keeps & supersedes original). |
 | **Replace outdated knowledge** | `rotless supersede <old_id> "<new truth>" [--from-candidate <hash>]` then `--apply` | Dry-run diff by default; `--apply` uses SHA-256 CAS and demotes the old card (`0.4x` in search, excluded from `warmup`). |
 | **Confirm a card is still accurate** | `rotless verify <id>` | Refreshes `verified_at`. If `stale_after` already expired, requires `--extend <days>`, `--stale-after YYYY-MM-DD`, or `--clear-stale`. |
@@ -56,6 +56,9 @@ uv tool install --upgrade git+https://github.com/JustinBibi/rotless.git && rotle
 | **Resume work from another coding agent** | `rotless handoff list --json` / `rotless handoff show <session_id>` | Read-only access across Claude Code, Codex, Antigravity, Antigravity CLI, OpenCode, OpenClaw, and Hermes. |
 | **Preview SessionStart context** | `rotless warmup --explain [--git-diff]` | Shows context-scored card ranking (`priority`, `type`, `cwd`/anchor match), char/token budget, and trust status in `<15ms`. |
 | **Audit & repair vault health** | `rotless lint --json` / `rotless lint --format github` / `rotless lint --fix --apply` | CI exits `1` on stale cards, drifted anchors, leaked secrets, or project workstation paths. `--fix` never auto-redacts secrets. |
+| **Diagnose & repair infrastructure** | `rotless doctor --json` / `rotless doctor --fix --apply` | Checks `config.toml`, `0700`/`0600` perms, SQLite `quick_check` & FTS5 sync, orphaned projects, Tier 1 hooks/templates, and session readability. |
+| **Import/export static rules** | `rotless import CLAUDE.md [--apply]` / `rotless export [-o AGENTS.md]` | Dry-run H2/H3 splitter on import (loop-immune against export markers); `export` updates only `<!-- rotless:begin -->...<!-- rotless:end -->` on `-o`. |
+| **Run or configure stdio MCP** | `rotless mcp [--read-only] [--cwd PATH]` / `rotless mcp --print-config` | Zero-dependency NDJSON MCP server (`rotless_warmup`, `rotless_search`, `rotless_show`, `rotless_handoff_*`, `rotless_add`, `rotless_verify`, `rotless_supersede`). |
 
 ---
 
@@ -66,15 +69,19 @@ uv tool install --upgrade git+https://github.com/JustinBibi/rotless.git && rotle
 - `--version`: print installed version.
 
 ### High-Value Subcommand Flags
-- **`search`**: `[query] [-q QUERY] [--scope memory|session|all] [--tags t1,t2] [-l N] [--expand] [--all-chunks] [--no-sync] [--raw-output] [--json]`
-- **`add` (alias `create`)**: `<content | -> [--title T] [--tags t1,t2] [--type learning|pitfall|architecture|decision] [--priority pinned|high|normal|low] [--anchors "path[::sym],..."] [--local] [--allow-redacted] [--from-candidate HASH] [--stale-after YYYY-MM-DD] [--verified] [--source-session S] [--source-ref R] [--force] [--json]`
-- **`edit`**: `<id> [--title T] [--content TEXT|-] [--tags t1,t2] [--add-tag T] [--remove-tag T] [--type TYPE] [--priority pinned|high|normal|low] [--anchors A] [--add-anchor A] [--remove-anchor A] [--stale-after DATE | --clear-stale] [--verify] [--allow-redacted] [--json]`
+- **`search`**: `[query] [-q QUERY] [--scope memory|session|all] [--tags t1,t2] [--type TYPE] [--status stable|superseded|deprecated|archived] [--origin local|project|global] [--since 7d|24h|YYYY-MM-DD] [-l N] [--expand] [--all-chunks] [--no-sync] [--raw-output] [--json]`
+- **`add` (alias `create`)**: `<content | -> [--title T] [--tags t1,t2] [--aliases a1,a2] [--type learning|pitfall|architecture|decision] [--priority pinned|high|normal|low] [--anchors "path[::sym],..."] [--local] [--allow-redacted] [--from-candidate HASH] [--stale-after YYYY-MM-DD] [--verified] [--source-session S] [--source-ref R] [--force] [--json]`
+- **`edit`**: `<id> [--title T] [--content TEXT|-] [--tags t1,t2] [--add-tag T] [--remove-tag T] [--aliases a1,a2] [--add-alias A] [--remove-alias A] [--type TYPE] [--priority pinned|high|normal|low] [--anchors A] [--add-anchor A] [--remove-anchor A] [--stale-after DATE | --clear-stale] [--verify] [--allow-redacted] [--json]`
 - **`archive`**: `<id> [--unarchive] [--json]`
 - **`verify`**: `<id> [--stale-after YYYY-MM-DD | --extend DAYS | --clear-stale] [--json]`
 - **`supersede`**: `<old_id> [new_content | -] [--by EXISTING_ID] [--tags ...] [--title ...] [--from-candidate HASH] [--apply] [--json]`
 - **`promote`**: `<id> [--keep-global] [--allow-redacted] [--force] [--apply] [--json]`
 - **`review`**: `[--days N] [-l N] [--source AGENT] [--project [PATH|NAME]] [--mark HASH --action approved|ignored|superseded [--target DOC_ID]] [--no-sync] [--json]`
 - **`lint`**: `[--local] [--fix] [--apply] [--format text|json|github] [--no-sync] [--json]`
+- **`doctor`**: `[--fix] [--apply] [--json]`
+- **`import`**: `<file> [--split-level 2|3] [--local | --global] [--tags t1,t2] [--type TYPE] [--priority PRIORITY] [--verified] [--force] [--allow-redacted] [--apply] [--json]`
+- **`export`**: `[--format agents-md|claude-md|markdown] [-o PATH] [--append | --replace] [--verified-only] [--include-global] [--max-chars N] [--json]`
+- **`mcp`**: `[--read-only] [--cwd PATH] [--print-config]`
 - **`warmup`**: `[--cwd DIR] [--budget CHARS] [--format text|claude-hook|codex-hook|agy-hook] [--git-diff | --no-git-diff] [--explain]`
 - **`handoff list|search|show`**: `[--source all|claude-code|codex|antigravity|antigravity-cli|opencode|openclaw|hermes] [-l N] [--mode auto|full|summary] [--tail N] [--range START:END] [--include-tools] [--json]`
 - **`trust` / `untrust`**: `rotless trust [path] | --list`, `rotless untrust [path]`
@@ -94,7 +101,8 @@ uv tool install --upgrade git+https://github.com/JustinBibi/rotless.git && rotle
 3. **Fail-Closed Team Writes**: When running `rotless add --local` or `rotless promote`, **never** bypass blocks with `--allow-redacted` blindly. Rewrite the note to remove tokens, credentials, and `/Users/<name>/...` or `/home/<name>/...` paths first.
 4. **Dry-Run Before Mutating**: `supersede`, `promote`, and `lint --fix` intentionally default to dry-run preview. Inspect the diff/preview (or JSON plan) first, then re-run with `--apply`.
 5. **Anti-Duplicate Discipline**: Search before `add`. If `add` exits `1` with a duplicate warning, prefer `rotless supersede <existing_id> "<updated truth>" --apply` instead of passing `--force`.
-6. **Non-Interactive Agent Usage**: Prefer `--json` on `status`, `search`, `review`, `lint`, and `handoff` so you never get stuck in interactive prompts (`review` without `--json` waits on stdin). For `rotless edit <id>`, always pass at least one field flag (e.g. `--title`, `--content`, `--add-anchor`, `--priority`, `--verify`) because bare `rotless edit <id>` opens `$EDITOR` and blocks headless agents.
+6. **Non-Interactive Agent Usage**: Prefer `--json` on `status`, `search`, `review`, `lint`, `doctor`, and `handoff` so you never get stuck in interactive prompts (`review` without `--json` waits on stdin). For `rotless edit <id>`, always pass at least one field flag (e.g. `--title`, `--content`, `--add-alias`, `--add-anchor`, `--priority`, `--verify`) because bare `rotless edit <id>` opens `$EDITOR` and blocks headless agents.
+7. **MCP Fail-Closed Trust**: `rotless mcp` enforces read-only gating when `--read-only` is set, rejects `local=True` writes on untrusted repos without auto-trusting, and never exposes `trust`, `untrust`, or `rm`.
 
 ---
 

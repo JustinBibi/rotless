@@ -8,10 +8,33 @@ from typing import Any
 
 from ..anchors import normalize_anchors, normalize_priority
 from ..models import DocSpec
-from ..text_utils import build_fts_queries, is_stale, normalize_tags, parse_json_str_list, tokenize_for_fts
+from ..text_utils import (
+    build_fts_queries,
+    is_stale,
+    normalize_aliases,
+    normalize_tags,
+    parse_json_str_list,
+    parse_since_cutoff,
+    tokenize_for_fts,
+)
 
 DEMOTED_STATUSES = frozenset({"deprecated", "superseded", "archived"})
 DEMOTED_WEIGHT = 0.4
+VALID_STATUSES = frozenset({"stable", "superseded", "deprecated", "archived"})
+
+
+def normalize_origin_filter(origin: str | None) -> str | None:
+    """Normalize origin filter ('local'|'project' -> 'project', 'global' -> 'global')."""
+    if origin is None:
+        return None
+    low = origin.strip().lower()
+    if not low:
+        return None
+    if low in ("local", "project"):
+        return "project"
+    if low == "global":
+        return "global"
+    raise ValueError(f"Invalid origin filter '{origin}'; expected local, project, or global.")
 
 
 def get_existing_doc_hashes(conn: sqlite3.Connection, scope: str) -> dict[str, tuple[str, float]]:
@@ -41,6 +64,8 @@ def upsert_document(conn: sqlite3.Connection, doc: DocSpec) -> None:
     """Insert or update a document via ON CONFLICT DO UPDATE and rebuild its FTS5 chunks."""
     conn.execute("DELETE FROM chunks WHERE doc_id = ?", (doc.doc_id,))
     tags_json = json.dumps(normalize_tags(doc.tags), ensure_ascii=False)
+    aliases_list = normalize_aliases(doc.aliases)
+    aliases_json = json.dumps(aliases_list, ensure_ascii=False)
     anchors_json = json.dumps(normalize_anchors(doc.anchors), ensure_ascii=False)
     priority = normalize_priority(doc.priority)
     conn.execute(
@@ -49,9 +74,9 @@ def upsert_document(conn: sqlite3.Connection, doc: DocSpec) -> None:
             doc_id, card_id, scope, origin, project_root, repo_key,
             source, title, path, tags, source_session, source_ref,
             mtime, content_hash, updated_at, status, superseded_by, stale_after, verified_at,
-            anchors, priority
+            anchors, priority, aliases
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(doc_id) DO UPDATE SET
             card_id=excluded.card_id,
             scope=excluded.scope,
@@ -72,7 +97,8 @@ def upsert_document(conn: sqlite3.Connection, doc: DocSpec) -> None:
             stale_after=excluded.stale_after,
             verified_at=excluded.verified_at,
             anchors=excluded.anchors,
-            priority=excluded.priority
+            priority=excluded.priority,
+            aliases=excluded.aliases
         """,
         (
             doc.doc_id,
@@ -96,10 +122,12 @@ def upsert_document(conn: sqlite3.Connection, doc: DocSpec) -> None:
             doc.verified_at or "",
             anchors_json,
             priority,
+            aliases_json,
         ),
     )
 
-    fts_tags = tokenize_for_fts(" ".join(doc.tags))
+    # Index aliases alongside tags so aliases inherit the 1.5x BM25 tags column weight without FTS5 rebuild.
+    fts_tags = tokenize_for_fts(" ".join([*doc.tags, *aliases_list]))
     fts_title = tokenize_for_fts(doc.title)
     for ch in doc.chunks:
         cur = conn.execute(
@@ -128,6 +156,7 @@ def _tags_match(doc_tags_json: str, required_tags: list[str]) -> bool:
 def _build_hit(doc_row: sqlite3.Row, chunk_row: sqlite3.Row | None, score: float, match_type: str) -> dict[str, Any]:
     row_keys = set(doc_row.keys())
     tags_list = parse_json_str_list(doc_row["tags"])
+    aliases_list = normalize_aliases(parse_json_str_list(doc_row["aliases"])) if "aliases" in row_keys else []
     anchors_list = normalize_anchors(parse_json_str_list(doc_row["anchors"])) if "anchors" in row_keys else []
     priority = normalize_priority(doc_row["priority"]) if "priority" in row_keys else "normal"
     stale_after = str(doc_row["stale_after"] or "")
@@ -142,6 +171,7 @@ def _build_hit(doc_row: sqlite3.Row, chunk_row: sqlite3.Row | None, score: float
         "title": doc_row["title"],
         "path": doc_row["path"],
         "tags": tags_list,
+        "aliases": aliases_list,
         "anchors": anchors_list,
         "priority": priority,
         "source_session": doc_row["source_session"],
@@ -191,9 +221,24 @@ def _dedupe_worktree_hits(
                 ordered.append(hit)
             continue
         if hit_local and not prev_local:
-            ordered = [h for h in ordered if not (str(h.get("card_id") or "") == cid and str(h.get("doc_id") or "") == prev_did)]
+            first_idx = next(
+                (
+                    idx
+                    for idx, h in enumerate(ordered)
+                    if str(h.get("card_id") or "") == cid and str(h.get("doc_id") or "") == prev_did
+                ),
+                None,
+            )
+            ordered = [
+                h
+                for h in ordered
+                if not (str(h.get("card_id") or "") == cid and str(h.get("doc_id") or "") == prev_did)
+            ]
             chosen_doc_by_card[cid] = (did, hit_local)
-            ordered.append(hit)
+            if first_idx is not None:
+                ordered.insert(first_idx, hit)
+            else:
+                ordered.append(hit)
     return ordered[:limit]
 
 
@@ -213,59 +258,141 @@ def _collapse_by_doc(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return ordered
 
 
+def _normalize_filter_params(
+    *,
+    scope: str = "all",
+    card_type: str | None = None,
+    status: str | None = None,
+    origin: str | None = None,
+    since: str | None = None,
+) -> tuple[str | None, str | None, str | None, str | None, str | None]:
+    scope_val = None if scope == "all" else scope
+    type_val = card_type.strip() if (card_type and card_type.strip()) else None
+    status_val: str | None = None
+    if status and status.strip():
+        clean_status = status.strip().lower()
+        if clean_status not in VALID_STATUSES:
+            opts = ", ".join(sorted(VALID_STATUSES))
+            raise ValueError(f"Invalid status filter '{status}'; expected one of: {opts}.")
+        status_val = clean_status
+    origin_val = normalize_origin_filter(origin)
+    since_val = parse_since_cutoff(since) if (since and since.strip()) else None
+    return scope_val, type_val, status_val, origin_val, since_val
+
+
+def _run_fts_pass_counted(
+    conn: sqlite3.Connection,
+    match_expr: str,
+    scope: str,
+    req_tags: list[str],
+    cand_limit: int,
+    *,
+    card_type: str | None = None,
+    status: str | None = None,
+    origin: str | None = None,
+    since: str | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    scope_val, type_val, status_val, origin_val, since_val = _normalize_filter_params(
+        scope=scope,
+        card_type=card_type,
+        status=status,
+        origin=origin,
+        since=since,
+    )
+    sql = """
+        SELECT f.rowid AS chunk_id, bm25(chunks_fts, 1.0, 1.5, 2.0) AS rank_score,
+               c.chunk_idx, c.turn_start, c.turn_end, c.timestamp, c.raw_text, d.*
+        FROM chunks_fts f
+        JOIN chunks c ON c.chunk_id = f.rowid
+        JOIN documents d ON d.doc_id = c.doc_id
+        WHERE chunks_fts MATCH ?
+          AND (? IS NULL OR d.scope = ?)
+          AND (? IS NULL OR LOWER(d.source) = LOWER(?))
+          AND (? IS NULL OR LOWER(d.status) = LOWER(?))
+          AND (? IS NULL OR d.origin = ?)
+          AND (? IS NULL OR d.updated_at >= ?)
+        ORDER BY rank_score ASC
+        LIMIT ?
+    """
+    params = (
+        match_expr,
+        scope_val,
+        scope_val,
+        type_val,
+        type_val,
+        status_val,
+        status_val,
+        origin_val,
+        origin_val,
+        since_val,
+        since_val,
+        cand_limit,
+    )
+    try:
+        rows = conn.execute(sql, params).fetchall()
+    except sqlite3.OperationalError:
+        return [], 0
+
+    scored: list[tuple[float, dict[str, Any]]] = []
+    for row in rows:
+        if not _tags_match(row["tags"], req_tags):
+            continue
+        row_status = str(row["status"] or "stable").lower()
+        stale_flag = is_stale(row["stale_after"])
+        mult = DEMOTED_WEIGHT if (row_status in DEMOTED_STATUSES or stale_flag) else 1.0
+        score = max(0.0, -float(row["rank_score"])) * mult
+        scored.append((score, _build_hit(row, row, score=score, match_type="fts")))
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [item[1] for item in scored], len(rows)
+
+
 def _run_fts_pass(
     conn: sqlite3.Connection,
     match_expr: str,
     scope: str,
     req_tags: list[str],
     cand_limit: int,
+    *,
+    card_type: str | None = None,
+    status: str | None = None,
+    origin: str | None = None,
+    since: str | None = None,
 ) -> list[dict[str, Any]]:
-    try:
-        if scope != "all":
-            rows = conn.execute(
-                """
-                SELECT f.rowid AS chunk_id, bm25(chunks_fts, 1.0, 1.5, 2.0) AS rank_score,
-                       c.chunk_idx, c.turn_start, c.turn_end, c.timestamp, c.raw_text,
-                       d.*
-                FROM chunks_fts f
-                JOIN chunks c ON c.chunk_id = f.rowid
-                JOIN documents d ON d.doc_id = c.doc_id
-                WHERE chunks_fts MATCH ? AND d.scope = ?
-                ORDER BY rank_score ASC
-                LIMIT ?
-                """,
-                (match_expr, scope, cand_limit),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """
-                SELECT f.rowid AS chunk_id, bm25(chunks_fts, 1.0, 1.5, 2.0) AS rank_score,
-                       c.chunk_idx, c.turn_start, c.turn_end, c.timestamp, c.raw_text,
-                       d.*
-                FROM chunks_fts f
-                JOIN chunks c ON c.chunk_id = f.rowid
-                JOIN documents d ON d.doc_id = c.doc_id
-                WHERE chunks_fts MATCH ?
-                ORDER BY rank_score ASC
-                LIMIT ?
-                """,
-                (match_expr, cand_limit),
-            ).fetchall()
-    except sqlite3.OperationalError:
-        return []
+    hits, _ = _run_fts_pass_counted(
+        conn,
+        match_expr,
+        scope,
+        req_tags,
+        cand_limit,
+        card_type=card_type,
+        status=status,
+        origin=origin,
+        since=since,
+    )
+    return hits
 
-    scored: list[tuple[float, dict[str, Any]]] = []
-    for row in rows:
-        if not _tags_match(row["tags"], req_tags):
-            continue
-        status = str(row["status"] or "stable").lower()
-        stale_flag = is_stale(row["stale_after"])
-        mult = DEMOTED_WEIGHT if (status in DEMOTED_STATUSES or stale_flag) else 1.0
-        score = max(0.0, -float(row["rank_score"])) * mult
-        scored.append((score, _build_hit(row, row, score=score, match_type="fts")))
 
-    scored.sort(key=lambda item: item[0], reverse=True)
-    return [item[1] for item in scored]
+def _query_fts_stage(
+    conn: sqlite3.Connection,
+    match_expr: str,
+    scope: str,
+    req_tags: list[str],
+    cand_limit: int,
+    target_count: int,
+    collapse_docs: bool,
+    filter_kw: dict[str, str | None],
+) -> list[dict[str, Any]]:
+    hits, raw_count = _run_fts_pass_counted(conn, match_expr, scope, req_tags, cand_limit, **filter_kw)
+    if collapse_docs:
+        hits = _collapse_by_doc(hits)
+    # Mitigate tag starvation when post-SQL tag filtering drops most of a saturated FTS window.
+    if req_tags and raw_count >= cand_limit and len(hits) < target_count:
+        expanded_limit = max(cand_limit * 4, 300)
+        hits, _ = _run_fts_pass_counted(conn, match_expr, scope, req_tags, expanded_limit, **filter_kw)
+        if collapse_docs:
+            hits = _collapse_by_doc(hits)
+    return hits
 
 
 def search_fts(
@@ -276,25 +403,32 @@ def search_fts(
     limit: int = 10,
     current_repo_key: str = "",
     collapse_docs: bool = True,
+    *,
+    card_type: str | None = None,
+    status: str | None = None,
+    origin: str | None = None,
+    since: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Run AND-first/OR-fallback FTS5 BM25 search with anti-rot demotion and doc collapsing."""
+    """Run AND-first/OR-fallback FTS5 BM25 search with SQL-pushed filters and anti-rot demotion."""
     and_expr, or_expr = build_fts_queries(query)
     if not or_expr:
         return []
     req_tags = tags or []
     cand_limit = max(limit * 6, 50)
+    filter_kw = {
+        "card_type": card_type,
+        "status": status,
+        "origin": origin,
+        "since": since,
+    }
 
-    raw_and = _run_fts_pass(conn, and_expr, scope, req_tags, cand_limit)
-    if collapse_docs:
-        raw_and = _collapse_by_doc(raw_and)
+    raw_and = _query_fts_stage(conn, and_expr, scope, req_tags, cand_limit, limit, collapse_docs, filter_kw)
     primary = _dedupe_worktree_hits(raw_and, current_repo_key, limit, collapse_docs=collapse_docs)
 
     if len(primary) >= limit or or_expr == and_expr:
         return primary[:limit]
 
-    raw_or = _run_fts_pass(conn, or_expr, scope, req_tags, cand_limit)
-    if collapse_docs:
-        raw_or = _collapse_by_doc(raw_or)
+    raw_or = _query_fts_stage(conn, or_expr, scope, req_tags, cand_limit, limit, collapse_docs, filter_kw)
 
     seen_doc_chunks = {(str(h["doc_id"]), h.get("chunk_id")) for h in primary}
     seen_docs = {str(h["doc_id"]) for h in primary}
@@ -320,6 +454,98 @@ def search_fts(
     return (primary + fallback)[:limit]
 
 
+def search_filtered(
+    conn: sqlite3.Connection,
+    scope: str = "all",
+    tags: list[str] | None = None,
+    *,
+    card_type: str | None = None,
+    status: str | None = None,
+    origin: str | None = None,
+    since: str | None = None,
+    limit: int = 10,
+    current_repo_key: str = "",
+) -> list[dict[str, Any]]:
+    """Return documents matching SQL metadata filters and required tags, ordered by updated_at DESC."""
+    req_tags = tags or []
+    scope_val, type_val, status_val, origin_val, since_val = _normalize_filter_params(
+        scope=scope,
+        card_type=card_type,
+        status=status,
+        origin=origin,
+        since=since,
+    )
+    sql = """
+        SELECT d.*
+        FROM documents d
+        WHERE (? IS NULL OR d.scope = ?)
+          AND (? IS NULL OR LOWER(d.source) = LOWER(?))
+          AND (? IS NULL OR LOWER(d.status) = LOWER(?))
+          AND (? IS NULL OR d.origin = ?)
+          AND (? IS NULL OR d.updated_at >= ?)
+        ORDER BY d.updated_at DESC
+    """
+    params = (
+        scope_val,
+        scope_val,
+        type_val,
+        type_val,
+        status_val,
+        status_val,
+        origin_val,
+        origin_val,
+        since_val,
+        since_val,
+    )
+    if limit <= 0:
+        return []
+
+    docs = conn.execute(sql, params).fetchall()
+
+    # Deduplicate by card_id in-place before chunk lookups so multi-worktree copies never starve results.
+    match_kind = "tag" if req_tags else "filter"
+    selected: list[sqlite3.Row] = []
+    chosen_by_card: dict[str, tuple[int, bool]] = {}
+    pending_non_local = 0
+
+    for doc in docs:
+        if not _tags_match(doc["tags"], req_tags):
+            continue
+        cid = str(doc["card_id"] or "")
+        if not cid:
+            if len(selected) < limit:
+                selected.append(doc)
+        else:
+            doc_local = bool(current_repo_key and str(doc["repo_key"] or "") == current_repo_key)
+            prev = chosen_by_card.get(cid)
+            if prev is None:
+                if len(selected) < limit:
+                    idx = len(selected)
+                    selected.append(doc)
+                    chosen_by_card[cid] = (idx, doc_local)
+                    if current_repo_key and not doc_local:
+                        pending_non_local += 1
+            else:
+                prev_idx, prev_local = prev
+                if doc_local and not prev_local:
+                    selected[prev_idx] = doc
+                    chosen_by_card[cid] = (prev_idx, True)
+                    pending_non_local -= 1
+
+        if len(selected) >= limit and (not current_repo_key or pending_non_local == 0):
+            break
+
+    results: list[dict[str, Any]] = []
+    for doc in selected[:limit]:
+        first_chunk = conn.execute(
+            "SELECT chunk_id, chunk_idx, raw_text, turn_start, turn_end, timestamp FROM chunks "
+            "WHERE doc_id = ? ORDER BY chunk_idx ASC LIMIT 1",
+            (doc["doc_id"],),
+        ).fetchone()
+        results.append(_build_hit(doc, first_chunk, score=1.0, match_type=match_kind))
+    return results
+
+
 def search_by_tags(
     conn: sqlite3.Connection,
     scope: str = "all",
@@ -328,28 +554,13 @@ def search_by_tags(
     current_repo_key: str = "",
 ) -> list[dict[str, Any]]:
     """Return documents matching all required tags, ordered by updated_at DESC."""
-    req_tags = tags or []
-    if scope != "all":
-        docs = conn.execute(
-            "SELECT * FROM documents WHERE scope = ? ORDER BY updated_at DESC",
-            (scope,),
-        ).fetchall()
-    else:
-        docs = conn.execute("SELECT * FROM documents ORDER BY updated_at DESC").fetchall()
-
-    results: list[dict[str, Any]] = []
-    for doc in docs:
-        if not _tags_match(doc["tags"], req_tags):
-            continue
-        first_chunk = conn.execute(
-            "SELECT chunk_id, chunk_idx, raw_text, turn_start, turn_end, timestamp FROM chunks "
-            "WHERE doc_id = ? ORDER BY chunk_idx ASC LIMIT 1",
-            (doc["doc_id"],),
-        ).fetchone()
-        results.append(_build_hit(doc, first_chunk, score=1.0, match_type="tag"))
-        if len(results) >= limit * 2:
-            break
-    return _dedupe_worktree_hits(results, current_repo_key, limit)
+    return search_filtered(
+        conn,
+        scope=scope,
+        tags=tags,
+        limit=limit,
+        current_repo_key=current_repo_key,
+    )
 
 
 def resolve_document(conn: sqlite3.Connection, target: str) -> sqlite3.Row | None:

@@ -149,21 +149,26 @@ def _default_data_dir() -> Path:
     return data_root / "rotless"
 
 
-def _warn_unknown_keys(raw: dict[str, Any], quiet: bool) -> None:
-    if quiet:
-        return
+def find_unknown_config_keys(raw: dict[str, Any]) -> list[str]:
+    """Return dotted names of unknown top-level or section keys in parsed config.toml."""
+    unknown: list[str] = []
     for key, val in raw.items():
         if key not in _KNOWN_TOP_KEYS:
-            print(f"[rotless] WARN: unknown config key '{key}' ignored.", file=sys.stderr)
+            unknown.append(str(key))
             continue
         if key in _KNOWN_SECTION_KEYS and isinstance(val, dict):
             allowed = _KNOWN_SECTION_KEYS[key]
             for sub_key in val:
                 if sub_key not in allowed:
-                    print(
-                        f"[rotless] WARN: unknown config key '[{key}].{sub_key}' ignored.",
-                        file=sys.stderr,
-                    )
+                    unknown.append(f"[{key}].{sub_key}")
+    return unknown
+
+
+def _warn_unknown_keys(raw: dict[str, Any], quiet: bool) -> None:
+    if quiet:
+        return
+    for key in find_unknown_config_keys(raw):
+        print(f"[rotless] WARN: unknown config key '{key}' ignored.", file=sys.stderr)
 
 
 def _as_int(val: Any, default: int, minimum: int = 0) -> int:

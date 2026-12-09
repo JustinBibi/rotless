@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 def get_document_columns(conn: sqlite3.Connection) -> set[str]:
@@ -36,7 +36,8 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         stale_after TEXT NOT NULL DEFAULT '',
         verified_at TEXT NOT NULL DEFAULT '',
         anchors TEXT NOT NULL DEFAULT '[]',
-        priority TEXT NOT NULL DEFAULT 'normal'
+        priority TEXT NOT NULL DEFAULT 'normal',
+        aliases TEXT NOT NULL DEFAULT '[]'
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_documents_scope_status_proj ON documents(scope, status, project_root)",
@@ -95,7 +96,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
 
 
 def init_schema(conn: sqlite3.Connection) -> None:
-    """Create all v2 tables, indexes, FTS5 virtual table, and delete trigger within the active transaction."""
+    """Create all v3 tables, indexes, FTS5 virtual table, and delete trigger within the active transaction."""
     for stmt in _SCHEMA_STATEMENTS:
         conn.execute(stmt)
 
@@ -109,10 +110,14 @@ def migrate_schema(conn: sqlite3.Connection, from_version: int) -> None:
             conn.execute("ALTER TABLE documents ADD COLUMN anchors TEXT NOT NULL DEFAULT '[]'")
         if "priority" not in cols:
             conn.execute("ALTER TABLE documents ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal'")
-        if from_version > 0:
-            # Record pre-upgrade schema version so sync knows existing memory rows need reindexing.
-            conn.execute(
-                "INSERT INTO sync_meta(key, value) VALUES ('indexed_schema_version', ?) "
-                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (str(from_version),),
-            )
+    if from_version < 3:
+        cols = get_document_columns(conn)
+        if "aliases" not in cols:
+            conn.execute("ALTER TABLE documents ADD COLUMN aliases TEXT NOT NULL DEFAULT '[]'")
+    if 0 < from_version < SCHEMA_VERSION:
+        # Record pre-upgrade schema version so sync knows existing memory rows need reindexing.
+        conn.execute(
+            "INSERT INTO sync_meta(key, value) VALUES ('indexed_schema_version', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (str(from_version),),
+        )

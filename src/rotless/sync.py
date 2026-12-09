@@ -30,7 +30,7 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def run_sync(
+def _run_sync_locked(
     cfg: RotlessConfig,
     *,
     scope: str = "all",
@@ -38,89 +38,104 @@ def run_sync(
     force: bool = False,
     warn: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """Incrementally synchronize memory vaults and/or cross-agent sessions."""
-    ensure_private_dir(cfg.data_dir)
+    """Execute sync while caller already holds cfg.sync_lock_path."""
     scopes = ["memory", "session"] if scope == "all" else [scope]
 
-    with file_lock(cfg.sync_lock_path):
-        conn = connect_rw(cfg.db_path)
-        try:
-            trusted = list_registered_projects(conn, trusted_only=True)
-            prev_chunk_sig = get_sync_meta(conn, "chunk_config_sig")
-            sig_changed = prev_chunk_sig is not None and prev_chunk_sig != cfg.chunk_config_sig
-            prev_schema = get_sync_meta(conn, "indexed_schema_version")
-            existing_map = {sc: get_existing_doc_hashes(conn, sc) for sc in scopes}
-        finally:
-            conn.close()
+    conn = connect_rw(cfg.db_path)
+    try:
+        trusted = list_registered_projects(conn, trusted_only=True)
+        prev_chunk_sig = get_sync_meta(conn, "chunk_config_sig")
+        sig_changed = prev_chunk_sig is not None and prev_chunk_sig != cfg.chunk_config_sig
+        prev_schema = get_sync_meta(conn, "indexed_schema_version")
+        existing_map = {sc: get_existing_doc_hashes(conn, sc) for sc in scopes}
+    finally:
+        conn.close()
 
-        effective_force = force or sig_changed
-        schema_upgraded = (
-            prev_schema is not None and prev_schema != str(SCHEMA_VERSION) and bool(existing_map.get("memory"))
-        )
-        collected: dict[str, tuple[list[Any], set[str], int, list[str]]] = {}
-        protected = collect_protected_source_sessions(cfg, trusted) if "session" in scopes else set()
+    effective_force = force or sig_changed
+    schema_upgraded = (
+        prev_schema is not None and prev_schema != str(SCHEMA_VERSION) and bool(existing_map.get("memory"))
+    )
+    collected: dict[str, tuple[list[Any], set[str], int, list[str]]] = {}
+    protected = collect_protected_source_sessions(cfg, trusted) if "session" in scopes else set()
 
-        for sc in scopes:
-            if sc == "memory":
-                docs, active_ids, skipped, missing_projs = collect_memories(
-                    cfg,
-                    existing_map[sc],
-                    trusted,
-                    force=effective_force or schema_upgraded,
-                    warn=warn,
-                )
-                collected[sc] = (docs, active_ids, skipped, missing_projs)
-            else:
-                docs, active_ids, skipped = collect_sessions(
-                    cfg,
-                    existing_map[sc],
-                    protected,
-                    force=effective_force,
-                    warn=warn,
-                )
-                collected[sc] = (docs, active_ids, skipped, [])
+    for sc in scopes:
+        if sc == "memory":
+            docs, active_ids, skipped, missing_projs = collect_memories(
+                cfg,
+                existing_map[sc],
+                trusted,
+                force=effective_force or schema_upgraded,
+                warn=warn,
+            )
+            collected[sc] = (docs, active_ids, skipped, missing_projs)
+        else:
+            docs, active_ids, skipped = collect_sessions(
+                cfg,
+                existing_map[sc],
+                protected,
+                force=effective_force,
+                warn=warn,
+            )
+            collected[sc] = (docs, active_ids, skipped, [])
 
-        summary: dict[str, Any] = {"dry_run": dry_run, "scopes": {}, "total_upserted": 0, "total_removed": 0}
-        if dry_run:
-            for sc, (docs, active_ids, skipped, missing_projs) in collected.items():
-                stale_ids = [did for did in existing_map[sc] if did not in active_ids]
-                summary["scopes"][sc] = {
-                    "updated": len(docs),
-                    "skipped": skipped,
-                    "removed": len(stale_ids),
-                    "missing_projects": len(missing_projs),
-                }
-            return summary
-
-        conn = connect_rw(cfg.db_path)
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            for sc, (docs, active_ids, skipped, missing_projs) in collected.items():
-                for missing_root in missing_projs:
-                    remove_registered_project(conn, missing_root)
-                stale_ids = [did for did in existing_map[sc] if did not in active_ids]
-                for did in stale_ids:
-                    delete_document(conn, did)
-                for doc in docs:
-                    upsert_document(conn, doc)
-                set_sync_meta(conn, f"last_sync:{sc}", _now_iso())
-                summary["scopes"][sc] = {
-                    "updated": len(docs),
-                    "skipped": skipped,
-                    "removed": len(stale_ids),
-                    "missing_projects": len(missing_projs),
-                }
-                summary["total_upserted"] += len(docs)
-                summary["total_removed"] += len(stale_ids)
-            set_sync_meta(conn, "chunk_config_sig", cfg.chunk_config_sig)
-            set_sync_meta(conn, "indexed_schema_version", str(SCHEMA_VERSION))
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+    summary: dict[str, Any] = {"dry_run": dry_run, "scopes": {}, "total_upserted": 0, "total_removed": 0}
+    if dry_run:
+        for sc, (docs, active_ids, skipped, missing_projs) in collected.items():
+            stale_ids = [did for did in existing_map[sc] if did not in active_ids]
+            summary["scopes"][sc] = {
+                "updated": len(docs),
+                "skipped": skipped,
+                "removed": len(stale_ids),
+                "missing_projects": len(missing_projs),
+            }
         return summary
+
+    conn = connect_rw(cfg.db_path)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        for sc, (docs, active_ids, skipped, missing_projs) in collected.items():
+            for missing_root in missing_projs:
+                remove_registered_project(conn, missing_root)
+            stale_ids = [did for did in existing_map[sc] if did not in active_ids]
+            for did in stale_ids:
+                delete_document(conn, did)
+            for doc in docs:
+                upsert_document(conn, doc)
+            set_sync_meta(conn, f"last_sync:{sc}", _now_iso())
+            summary["scopes"][sc] = {
+                "updated": len(docs),
+                "skipped": skipped,
+                "removed": len(stale_ids),
+                "missing_projects": len(missing_projs),
+            }
+            summary["total_upserted"] += len(docs)
+            summary["total_removed"] += len(stale_ids)
+        set_sync_meta(conn, "chunk_config_sig", cfg.chunk_config_sig)
+        set_sync_meta(conn, "indexed_schema_version", str(SCHEMA_VERSION))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    return summary
+
+
+def run_sync(
+    cfg: RotlessConfig,
+    *,
+    scope: str = "all",
+    dry_run: bool = False,
+    force: bool = False,
+    warn: Callable[[str], None] | None = None,
+    lock_held: bool = False,
+) -> dict[str, Any]:
+    """Incrementally synchronize memory vaults and/or cross-agent sessions."""
+    ensure_private_dir(cfg.data_dir)
+    if lock_held:
+        return _run_sync_locked(cfg, scope=scope, dry_run=dry_run, force=force, warn=warn)
+    with file_lock(cfg.sync_lock_path):
+        return _run_sync_locked(cfg, scope=scope, dry_run=dry_run, force=force, warn=warn)
 
 
 def _norm_path(path_str: str) -> str:

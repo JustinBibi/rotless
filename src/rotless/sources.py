@@ -15,6 +15,7 @@ from .models import ChunkSpec, DocSpec
 from .text_utils import (
     chunk_text,
     derive_title,
+    normalize_aliases,
     normalize_tags,
     parse_frontmatter,
     redact_secrets,
@@ -90,6 +91,7 @@ def load_memory_file(
     tags = normalize_tags(meta.get("tags") or [])
     if not tags:
         tags = ["memory"]
+    aliases = normalize_aliases([redact_secrets(a) for a in normalize_aliases(meta.get("aliases") or [])])
     updated_at = str(meta.get("updated_at") or meta.get("created_at") or _iso_from_ts(mtime))
     status = str(meta.get("status") or "stable").strip().lower() or "stable"
     anchors = normalize_anchors(meta.get("anchors") or [])
@@ -123,6 +125,7 @@ def load_memory_file(
         verified_at=str(meta.get("verified_at") or "").strip(),
         anchors=anchors,
         priority=priority,
+        aliases=aliases,
     )
 
 

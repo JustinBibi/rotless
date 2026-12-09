@@ -27,3 +27,34 @@ The following agents are supported strictly read-only for `rotless handoff` and 
 - **OpenCode** (`$XDG_DATA_HOME/opencode/opencode.db`)
 - **OpenClaw** (`~/.openclaw/agents/*/sessions/*.jsonl`)
 - **Hermes** (`~/.hermes/state.db`)
+
+## Zero-Dependency Stdio MCP Server (`rotless mcp`)
+
+Any MCP-compatible client (Claude Code, Codex, Cursor, Antigravity, etc.) can connect over newline-delimited stdio JSON-RPC 2.0 without installing third-party packages:
+
+```bash
+# Print copy-pasteable mcpServers JSON (read-only or full mode)
+rotless mcp --print-config
+rotless mcp --print-config --read-only --cwd /path/to/repo
+```
+
+### Exposed Tools & Annotations
+
+| Tool | Mode | `readOnlyHint` | `destructiveHint` | `idempotentHint` | Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `rotless_warmup` | Read | `true` | `false` | `true` | Fail-closed on untrusted repos; nonce-fenced output |
+| `rotless_search` | Read | `true` | `false` | `true` | Supports `query`, `scope`, `tags`, `type`, `status`, `origin`, `since`, `expand` |
+| `rotless_show` | Read | `true` | `false` | `true` | Displays metadata (including `Aliases:`) and nonce-fenced body |
+| `rotless_handoff_list` | Read | `true` | `false` | `true` | 7-agent read-only session listing (`days`, `source`, `limit`) |
+| `rotless_handoff_show` | Read | `true` | `false` | `true` | Hybrid summary / turn range wrapped in `session-log` nonce fence |
+| `rotless_add` | Write | `false` | `false` | `false` | Rejects `local=True` on untrusted repos; enforces secret & duplicate guards |
+| `rotless_verify` | Write | `false` | `false` | `true` | CAS `verified_at` refresh with expired `stale_after` guard |
+| `rotless_supersede` | Write | `false` | `false` | `false` | Atomic CAS supersede; checks repo trust for project cards |
+
+`trust`, `untrust`, `rm`, `init`, `doctor`, `import`, and `export` are intentionally excluded from MCP. Pass `--read-only` to expose only the 5 read-only tools.
+
+## Static-Rule Migration & Diagnostics
+
+- **Import static rules**: `rotless import CLAUDE.md [--split-level 2|3] [--local | --global]` previews splits on H2/H3 headings (ignoring `#` inside code fences and `<!-- rotless:begin -->...<!-- rotless:end -->` export blocks); pass `--apply` to write.
+- **Export for teammates/CI**: `rotless export [--format agents-md|claude-md|markdown] [-o AGENTS.md] [--verified-only] [--include-global]` compiles active safe cards into a fenced `<!-- rotless:begin -->...<!-- rotless:end -->` block without touching surrounding hand-written documentation.
+- **Infrastructure diagnostics**: `rotless doctor` audits `config.toml`, `0700`/`0600` permissions, SQLite `quick_check` & FTS5 consistency, orphaned trusted projects, Tier 1 hook binaries/templates, and session readability. `rotless doctor --fix --apply` repairs permissions, prunes orphaned projects, and rebuilds out-of-sync FTS5 without modifying third-party agent configs.

@@ -266,3 +266,29 @@ def test_lint_github_syntax_redaction_pinned_buckets_and_symlink_parent(
     sym_rep = run_lint(cfg, local_only=True, cwd=sym_repo)
     assert sym_rep["total_memories"] == 0
     assert sym_rep["leaked_secrets"] == []
+
+
+def test_lint_detects_secret_and_workstation_path_in_aliases(
+    cfg: RotlessConfig,
+    fake_git_repo: Path,
+) -> None:
+    proj_card = add_card(
+        cfg,
+        "Clean project body.",
+        title="Alias security card",
+        aliases="safe-alias",
+        local=True,
+        cwd=fake_git_repo,
+    )
+    cpath = Path(proj_card["path"])
+    cpath.write_text(
+        cpath.read_text(encoding="utf-8").replace(
+            'aliases: ["safe-alias"]',
+            'aliases: ["sk-proj-abcdefghijklmnop12345", "/Users/alice/secret"]',
+        ),
+        encoding="utf-8",
+    )
+    report = run_lint(cfg, local_only=True, cwd=fake_git_repo)
+    assert not report["is_healthy"]
+    assert len(report["leaked_secrets"]) == 1
+    assert len(report["workstation_paths"]) == 1

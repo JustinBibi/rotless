@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 # Match PEM and PGP private key blocks first.
@@ -60,6 +60,7 @@ _KNOWN_FM_ORDER = [
     "title",
     "type",
     "tags",
+    "aliases",
     "priority",
     "anchors",
     "status",
@@ -275,6 +276,56 @@ def normalize_tags(tags: Any) -> list[str]:
             seen.add(low)
             out.append(item)
     return out
+
+
+def normalize_aliases(raw: Any, *, max_items: int = 20, max_len: int = 80) -> list[str]:
+    """Normalize comma-separated string or iterable of aliases into unique bounded items."""
+    if isinstance(raw, str):
+        raw_items = [a.strip() for a in raw.split(",")]
+    elif isinstance(raw, (list, tuple, set)):
+        raw_items = [str(a).strip() for a in raw]
+    else:
+        raw_items = []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        clean = strip_invisible_unicode(item).strip()[:max_len].strip()
+        low = clean.lower()
+        if clean and low not in seen:
+            seen.add(low)
+            out.append(clean)
+            if len(out) >= max_items:
+                break
+    return out
+
+
+_SINCE_REL_RE = re.compile(r"^(\d+)\s*([hdwHDW])$")
+
+
+def parse_since_cutoff(raw: str, *, now: datetime | None = None) -> str:
+    """Parse relative duration (7d/24h/2w) or ISO date/timestamp into normalized UTC ISO string."""
+    clean = (raw or "").strip()
+    if not clean:
+        raise ValueError("Empty --since value; expected relative duration (e.g. 7d, 24h, 2w) or ISO date.")
+    m = _SINCE_REL_RE.match(clean)
+    if m:
+        qty = int(m.group(1))
+        if qty < 1:
+            raise ValueError(f"Invalid --since duration '{clean}': quantity must be >= 1.")
+        unit = m.group(2).lower()
+        ref_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        try:
+            delta = timedelta(hours=qty) if unit == "h" else timedelta(days=qty * (7 if unit == "w" else 1))
+            cutoff = ref_now - delta
+        except OverflowError as exc:
+            raise ValueError(f"Invalid --since duration '{clean}': out of supported date range.") from exc
+        return cutoff.strftime("%Y-%m-%dT%H:%M:%SZ")
+    parsed = parse_iso_datetime(clean)
+    if parsed is None:
+        raise ValueError(
+            f"Invalid --since value '{clean}'; expected 7d/24h/2w or YYYY-MM-DD[THH:MM:SSZ]."
+        )
+    return parsed.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _split_camel_and_acronym(word: str) -> list[str]:

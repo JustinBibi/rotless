@@ -11,8 +11,8 @@
 ## Unidirectional Module DAG
 
 ```text
-Layer 4 (Entrypoints):  cli.py (lazy subcommand imports), integrations/*
-Layer 3 (Use-Cases):    warmup.py, sync.py, review.py, lint.py, handoff.py, vault.py
+Layer 4 (Entrypoints):  cli.py (lazy subcommand imports), mcp_server.py, integrations/*
+Layer 3 (Use-Cases):    warmup.py, sync.py, review.py, lint.py, handoff.py, vault.py, doctor.py, migrate.py
 Layer 2 (Adapters):     store/ (conn, schema, search, state), sessions/*, sources.py, trace_audit.py
 Layer 1 (Pure Core):    models.py, config.py, fs_atomic.py, text_utils.py, anchors.py
 ```
@@ -20,9 +20,15 @@ Layer 1 (Pure Core):    models.py, config.py, fs_atomic.py, text_utils.py, ancho
 ## Concurrency & Warmup Freshness
 
 - **`connect_ro(busy_timeout_ms=50)`**: Used by `warmup` and read commands via `file:...?mode=ro` URI + `PRAGMA query_only = ON`. Never switches WAL mode or executes DDL.
-- **`connect_rw(busy_timeout_ms=5000)`**: Used by `vault`, `sync`, `trust`, and `review`. Pre-creates DB files with `0600` and applies migrations atomically via `PRAGMA user_version`.
+- **`connect_rw(busy_timeout_ms=5000)`**: Used by `vault`, `sync`, `trust`, `review`, and `doctor --fix --apply`. Pre-creates DB files with `0600` and applies migrations atomically via `PRAGMA user_version` (`SCHEMA_VERSION = 3`).
+- **Schema v3 `aliases` & Zero-Rebuild FTS5**: `documents.aliases` stores JSON alias arrays (`connect_ro` falls back to `[]` on unmigrated v1/v2 DBs), and `upsert_document` indexes `tags + aliases` into `chunks_fts.tags` (`1.5x` BM25 weight) without rebuilding the 3-column FTS5 virtual table. Multi-dimensional `search` filters (`--type`, `--status`, `--origin`, `--since`) are pushed directly into SQLite `WHERE` predicates before `LIMIT`.
 - **Direct Disk Read for Trusted Overlays**: `warmup` reads `<repo>/.rotless/memories/*.md` directly from disk (bounded to `200` files / `64KB` each) so `git pull`, `git checkout`, and `git worktree` switches take effect immediately without requiring a manual `rotless sync`.
-- **FTS5 Consistency**: `chunks_fts.rowid` mirrors `chunks.chunk_id`, and an `AFTER DELETE ON chunks` SQLite trigger guarantees zero orphaned FTS5 entries.
+- **FTS5 Consistency**: `chunks_fts.rowid` mirrors `chunks.chunk_id`, an `AFTER DELETE ON chunks` SQLite trigger prevents orphaned FTS5 entries, and `rotless doctor [--fix --apply]` audits and repairs any FTS5 desync, loose permissions, or orphaned `registered_projects` rows.
+
+## MCP & Migration Safety Boundaries
+
+- **Zero-Dependency Stdio MCP (`mcp_server.py`)**: Speaks NDJSON JSON-RPC 2.0 over `stdin`/`stdout` with `stderr`-only diagnostics (`warn=` callbacks). Never exposes `trust`, `untrust`, `rm`, `init`, `doctor`, `import`, or `export`; fails closed on untrusted repos for both `rotless_warmup` and `local=True` writes; and wraps retrieved memory/session bodies in per-call nonce fences.
+- **Bidirectional Static-Rule Migration (`migrate.py`)**: `rotless import` defaults to dry-run (`--apply` to write through `vault.add_card`) and strips `<!-- rotless:begin -->...<!-- rotless:end -->` spans to prevent export/import loops. `rotless export` defaults to `stdout`, enforces fail-closed secret/workstation-path gates, and updates only fenced marker regions atomically on `-o <path>` (refusing unfenced overwrites unless `--append` or `--replace` is given).
 
 ## Anti-Rot Lifecycle
 

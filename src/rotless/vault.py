@@ -40,6 +40,7 @@ from .text_utils import (
     format_frontmatter,
     is_stale,
     is_verification_stale,
+    normalize_aliases,
     normalize_tags,
     parse_frontmatter,
     parse_iso_datetime,
@@ -61,8 +62,20 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _sanitize_text(text: str) -> str:
+    return redact_secrets(strip_invisible_unicode(text)).strip()
+
+
+def _has_secret_or_obfuscated(text: str) -> bool:
+    return contains_secret(text) or contains_secret(strip_invisible_unicode(text))
+
+
+def _has_local_path_or_obfuscated(text: str) -> bool:
+    return contains_local_abs_path(text) or contains_local_abs_path(strip_invisible_unicode(text))
+
+
 def _relativize_ref(source_ref: str, project_root: Path | None) -> str:
-    ref = (source_ref or "").strip()
+    ref = strip_invisible_unicode(source_ref or "").strip()
     if not ref:
         return ""
     if project_root is not None:
@@ -102,21 +115,23 @@ def _iter_frontmatter_strings(meta: dict[str, Any]) -> Iterator[tuple[str, str]]
                     yield key, str(item)
 
 
-def _assert_project_card_safe(
+def assert_project_card_safe(
     meta: dict[str, Any],
     body: str,
     project_root: Path | None,
     *,
     action: str,
 ) -> None:
-    unsafe = contains_secret(body) or contains_local_abs_path(body)
+    """Fail-closed check blocking unredacted secrets or workstation paths, including obfuscated Unicode."""
+    unsafe = _has_secret_or_obfuscated(body) or _has_local_path_or_obfuscated(body)
     if not unsafe:
         for key, text in _iter_frontmatter_strings(meta):
-            if contains_secret(text):
+            if _has_secret_or_obfuscated(text):
                 unsafe = True
                 break
-            if contains_local_abs_path(text):
-                if key == "source_ref" and project_root is not None and is_path_inside_root(text, project_root):
+            if _has_local_path_or_obfuscated(text):
+                clean_text = strip_invisible_unicode(text)
+                if key == "source_ref" and project_root is not None and is_path_inside_root(clean_text, project_root):
                     continue
                 unsafe = True
                 break
@@ -125,6 +140,9 @@ def _assert_project_card_safe(
             f"Refusing {action}: detected unredacted secret or workstation-specific path. "
             "Sanitize the content or pass --allow-redacted."
         )
+
+
+_assert_project_card_safe = assert_project_card_safe
 
 
 def _sanitize_frontmatter(
@@ -142,15 +160,15 @@ def _sanitize_frontmatter(
             cleaned[key] = (
                 _relativize_ref(raw_ref, project_root)
                 if origin == "project"
-                else strip_invisible_unicode(redact_secrets(raw_ref)).strip()
+                else _sanitize_text(raw_ref)
             )
         elif isinstance(val, str):
-            cleaned[key] = strip_invisible_unicode(redact_secrets(val)).strip()
+            cleaned[key] = _sanitize_text(val)
         elif isinstance(val, list):
             cleaned[key] = [
                 s
                 for item in val
-                if (s := strip_invisible_unicode(redact_secrets(str(item))).strip())
+                if (s := _sanitize_text(str(item)))
             ]
         else:
             cleaned[key] = val
@@ -195,6 +213,7 @@ def add_card(
     content: str,
     *,
     tags: list[str] | str = "",
+    aliases: list[str] | str = "",
     title: str = "",
     card_type: str = "learning",
     priority: str = "normal",
@@ -217,6 +236,7 @@ def add_card(
 
     clean_priority = validate_priority(priority)
     anchor_list = validate_anchors(anchors)
+    raw_aliases = normalize_aliases(aliases)
 
     tag_list = normalize_tags(tags)
     if not tag_list:
@@ -229,10 +249,11 @@ def add_card(
     if local and git_ctx is not None:
         project_root, common_dir, repo_name = git_ctx
         if not allow_redacted:
-            _assert_project_card_safe(
+            assert_project_card_safe(
                 {
                     "title": title.strip(),
                     "tags": tag_list,
+                    "aliases": raw_aliases,
                     "type": card_type.strip(),
                     "source_session": source_session.strip(),
                     "source_ref": source_ref.strip(),
@@ -244,9 +265,9 @@ def add_card(
             )
         clean_ref = _relativize_ref(source_ref, project_root)
     else:
-        clean_ref = strip_invisible_unicode(redact_secrets(source_ref)).strip()
+        clean_ref = _sanitize_text(source_ref)
 
-    clean_content = strip_invisible_unicode(redact_secrets(raw_content)).strip()
+    clean_content = _sanitize_text(raw_content)
     if not clean_content:
         raise ValueError("Memory content is empty after sanitization.")
 
@@ -255,11 +276,11 @@ def add_card(
         if proj_tag.lower() not in {t.lower() for t in tag_list}:
             tag_list.append(proj_tag)
 
-    raw_title = redact_secrets(title.strip()) or derive_title(clean_content)
-    card_title = strip_invisible_unicode(raw_title).strip() or derive_title(clean_content)
-    clean_type = strip_invisible_unicode(redact_secrets(card_type or "learning")).strip() or "learning"
-    clean_session = strip_invisible_unicode(redact_secrets(source_session)).strip()
-    clean_tags = [t for x in tag_list if (t := strip_invisible_unicode(redact_secrets(x)).strip())] or ["memory"]
+    card_title = _sanitize_text(title) or derive_title(clean_content)
+    clean_type = _sanitize_text(card_type or "learning") or "learning"
+    clean_session = _sanitize_text(source_session)
+    clean_tags = [t for x in tag_list if (t := _sanitize_text(x))] or ["memory"]
+    clean_aliases = normalize_aliases([_sanitize_text(a) for a in raw_aliases])
     uid = str(uuid.uuid4())
     now = _now_iso()
 
@@ -299,6 +320,8 @@ def add_card(
             "source_session": clean_session,
             "source_ref": clean_ref,
         }
+        if clean_aliases:
+            meta["aliases"] = clean_aliases
         if clean_priority != "normal":
             meta["priority"] = clean_priority
         if anchor_list:
@@ -339,7 +362,8 @@ def add_card(
             "origin": origin,
             "path": str(fpath),
             "title": card_title,
-            "tags": tag_list,
+            "tags": clean_tags,
+            "aliases": clean_aliases,
             "priority": clean_priority,
             "anchors": anchor_list,
         }
@@ -408,7 +432,11 @@ def supersede_card(
                 old_tags = meta.get("tags") or []
                 merged_tags = normalize_tags(tags) if tags else normalize_tags(old_tags)
                 is_local = str(old_row["origin"]) == "project"
-                proj_cwd = Path(str(old_row["project_root"])) if is_local and old_row["project_root"] else cwd
+                proj_cwd = (
+                    (Path(str(old_row["project_root"])) if old_row["project_root"] else cwd)
+                    if is_local
+                    else None
+                )
                 conn.close()
                 new_card_info = add_card(
                     cfg,
@@ -419,6 +447,7 @@ def supersede_card(
                     cwd=proj_cwd,
                     verified=verified,
                     force=True,
+                    auto_project_tag=is_local,
                 )
                 conn = connect_rw(cfg.db_path)
                 target_card_id = str(new_card_info["card_id"])
@@ -603,7 +632,7 @@ def _validate_promote_source(
     if not allow_redacted:
         audit_meta = dict(meta)
         audit_meta["title"] = str(meta.get("title") or derive_title(body))
-        _assert_project_card_safe(audit_meta, body, project_root, action="promote")
+        assert_project_card_safe(audit_meta, body, project_root, action="promote")
     return old_row, old_path, raw_bytes, meta, body
 
 
@@ -633,17 +662,12 @@ def promote_card(
             old_text = raw_bytes.decode("utf-8")
             now = _now_iso()
 
-            clean_body = strip_invisible_unicode(redact_secrets(body)).strip()
+            clean_body = _sanitize_text(body)
             if not clean_body:
                 raise ValueError("Memory content is empty after sanitization.")
             raw_title = str(meta.get("title") or derive_title(clean_body))
-            clean_title = strip_invisible_unicode(redact_secrets(raw_title)).strip() or derive_title(clean_body)
+            clean_title = _sanitize_text(raw_title) or derive_title(clean_body)
             clean_ref = _relativize_ref(str(meta.get("source_ref") or ""), project_root)
-
-            proj_tag_lower = f"project:{repo_name}".lower()
-            new_tags = [t for t in normalize_tags(meta.get("tags") or []) if t.lower() != proj_tag_lower]
-            if not new_tags:
-                new_tags = ["memory"]
 
             new_card_id = str(uuid.uuid4()) if keep_global else str(meta.get("id") or old_row["card_id"])
             fname = f"{now[:10]}_{slugify(clean_title)}_{new_card_id[:8]}.md"
@@ -661,21 +685,31 @@ def promote_card(
                 origin="project",
                 project_root=project_root,
             )
+            proj_tag_lower = f"project:{repo_name}".lower()
+            new_tags = [t for t in normalize_tags(promoted_meta.get("tags") or []) if t.lower() != proj_tag_lower]
+            if not new_tags:
+                new_tags = ["memory"]
             promoted_meta.update(
                 {
                     "id": new_card_id,
                     "title": clean_title,
-                    "type": strip_invisible_unicode(redact_secrets(str(meta.get("type") or "learning"))).strip() or "learning",
+                    "type": _sanitize_text(str(meta.get("type") or "learning")) or "learning",
                     "tags": new_tags,
                     "status": "stable",
                     "created_at": str(meta.get("created_at") or now),
                     "updated_at": now,
-                    "source_session": strip_invisible_unicode(redact_secrets(str(meta.get("source_session") or ""))).strip(),
+                    "source_session": _sanitize_text(str(meta.get("source_session") or "")),
                     "source_ref": clean_ref,
                 }
             )
             if str(meta.get("stale_after") or "").strip():
                 promoted_meta["stale_after"] = str(meta["stale_after"]).strip()
+            if "aliases" in meta:
+                norm_aliases = normalize_aliases(promoted_meta.get("aliases"))
+                if norm_aliases:
+                    promoted_meta["aliases"] = norm_aliases
+                else:
+                    promoted_meta.pop("aliases", None)
             if "anchors" in meta:
                 norm_anchors = validate_anchors(meta.get("anchors"))
                 if norm_anchors:
@@ -805,6 +839,9 @@ def _apply_non_interactive_edits(
     tags: list[str] | str | None,
     add_tags: list[str] | str | None,
     remove_tags: list[str] | str | None,
+    aliases: list[str] | str | None,
+    add_aliases: list[str] | str | None,
+    remove_aliases: list[str] | str | None,
     card_type: str | None,
     priority: str | None,
     anchors: list[str] | str | None,
@@ -827,6 +864,14 @@ def _apply_non_interactive_edits(
     if tags is not None or add_tags is not None or remove_tags is not None:
         merged_tags = _merge_list_field(new_meta.get("tags") or [], tags, add_tags, remove_tags, normalize_tags)
         new_meta["tags"] = merged_tags or ["memory"]
+    if aliases is not None or add_aliases is not None or remove_aliases is not None:
+        merged_aliases = _merge_list_field(
+            new_meta.get("aliases") or [], aliases, add_aliases, remove_aliases, normalize_aliases
+        )
+        if merged_aliases:
+            new_meta["aliases"] = merged_aliases
+        else:
+            new_meta.pop("aliases", None)
     if priority is not None:
         clean_prio = validate_priority(priority)
         if clean_prio == "normal":
@@ -864,13 +909,13 @@ def _validate_edited_card(
     if origin == "project" and not allow_redacted:
         audit_meta = dict(new_meta)
         audit_meta["title"] = raw_title
-        _assert_project_card_safe(audit_meta, new_body, project_root, action="edit on project card")
+        assert_project_card_safe(audit_meta, new_body, project_root, action="edit on project card")
 
-    clean_body = strip_invisible_unicode(redact_secrets(new_body)).strip()
+    clean_body = _sanitize_text(new_body)
     if not clean_body:
         raise ValueError("Memory content cannot be empty.")
     sanitized = _sanitize_frontmatter(new_meta, origin=origin, project_root=project_root)
-    raw_clean_title = strip_invisible_unicode(redact_secrets(raw_title)).strip()
+    raw_clean_title = _sanitize_text(raw_title)
     sanitized["title"] = raw_clean_title or derive_title(clean_body)
     sanitized["tags"] = normalize_tags(sanitized.get("tags") or []) or ["memory"]
 
@@ -889,6 +934,13 @@ def _validate_edited_card(
             sanitized["stale_after"] = clean_stale
         else:
             sanitized.pop("stale_after", None)
+
+    if "aliases" in sanitized:
+        norm_aliases = normalize_aliases(sanitized.get("aliases"))
+        if norm_aliases:
+            sanitized["aliases"] = norm_aliases
+        else:
+            sanitized.pop("aliases", None)
 
     if "anchors" in sanitized:
         norm_anc = validate_anchors(sanitized.get("anchors"))
@@ -916,6 +968,7 @@ def _edit_unchanged_result(doc_id: str, card_id: str, fpath: Path, meta: dict[st
         "needs_verify": False,
         "priority": normalize_priority(meta.get("priority")),
         "anchors": normalize_anchors(meta.get("anchors") or []),
+        "aliases": normalize_aliases(meta.get("aliases") or []),
     }
 
 
@@ -970,6 +1023,9 @@ def edit_card(
     tags: list[str] | str | None = None,
     add_tags: list[str] | str | None = None,
     remove_tags: list[str] | str | None = None,
+    aliases: list[str] | str | None = None,
+    add_aliases: list[str] | str | None = None,
+    remove_aliases: list[str] | str | None = None,
     card_type: str | None = None,
     priority: str | None = None,
     anchors: list[str] | str | None = None,
@@ -994,6 +1050,9 @@ def edit_card(
             tags is not None,
             add_tags is not None,
             remove_tags is not None,
+            aliases is not None,
+            add_aliases is not None,
+            remove_aliases is not None,
             card_type is not None,
             priority is not None,
             anchors is not None,
@@ -1061,6 +1120,9 @@ def edit_card(
                     tags=tags,
                     add_tags=add_tags,
                     remove_tags=remove_tags,
+                    aliases=aliases,
+                    add_aliases=add_aliases,
+                    remove_aliases=remove_aliases,
                     card_type=card_type,
                     priority=priority,
                     anchors=anchors,
@@ -1114,6 +1176,7 @@ def edit_card(
                 "needs_verify": needs_verify,
                 "priority": str(new_meta.get("priority") or "normal"),
                 "anchors": list(new_meta.get("anchors") or []),
+                "aliases": list(new_meta.get("aliases") or []),
             }
         finally:
             conn.close()
