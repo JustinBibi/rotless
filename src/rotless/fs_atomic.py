@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import fnmatch
 import hashlib
 import os
 import shlex
@@ -189,6 +190,113 @@ def atomic_write_text(
     finally:
         if tmp_path is not None and tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
+
+
+def _match_glob_segments(path_parts: tuple[str, ...], pat_parts: tuple[str, ...]) -> bool:
+    """Match POSIX path segments against glob pattern segments supporting '**'."""
+    memo: dict[tuple[int, int], bool] = {}
+
+    def _dp(i: int, j: int) -> bool:
+        key = (i, j)
+        if key in memo:
+            return memo[key]
+        if j == len(pat_parts):
+            res = i == len(path_parts)
+        elif pat_parts[j] == "**":
+            res = _dp(i, j + 1) or (i < len(path_parts) and _dp(i + 1, j))
+        elif i < len(path_parts) and fnmatch.fnmatchcase(path_parts[i], pat_parts[j]):
+            res = _dp(i + 1, j + 1)
+        else:
+            res = False
+        memo[key] = res
+        return res
+
+    return _dp(0, 0)
+
+
+def match_posix_glob(rel_posix: str, pattern: str) -> bool:
+    """Match a POSIX relative path against a glob pattern supporting '**'."""
+    clean_path = rel_posix.strip("/")
+    clean_pat = pattern.strip("/")
+    if not clean_path or not clean_pat:
+        return False
+    path_parts = tuple(p for p in clean_path.split("/") if p and p != ".")
+    pat_parts = tuple(p for p in clean_pat.split("/") if p and p != ".")
+    if not path_parts or not pat_parts:
+        return False
+    return _match_glob_segments(path_parts, pat_parts)
+
+
+def matches_ignore_pattern(rel_posix: str, pattern: str) -> bool:
+    """Return True if rel_posix matches an ignore pattern (full path or bare segment/filename)."""
+    clean_pat = pattern.strip("/")
+    if not clean_pat:
+        return False
+    if match_posix_glob(rel_posix, clean_pat):
+        return True
+    if "/" not in clean_pat and "**" not in clean_pat:
+        return any(fnmatch.fnmatchcase(seg, clean_pat) for seg in rel_posix.split("/") if seg)
+    return False
+
+
+def safe_iter_collection_files(
+    root_dir: Path,
+    *,
+    glob_patterns: tuple[str, ...] = ("**/*.md",),
+    ignore_patterns: tuple[str, ...] = (),
+    max_files: int = 5000,
+    max_bytes: int = 262144,
+) -> list[tuple[Path, str]]:
+    """Safely enumerate regular files in a collection root without following symlinks."""
+    if root_dir.is_symlink() or not root_dir.is_dir():
+        return []
+    root_real = root_dir.resolve(strict=True)
+
+    results: list[tuple[Path, str]] = []
+    stack: list[Path] = [root_dir]
+    while stack:
+        cur_dir = stack.pop()
+        try:
+            entries = sorted(cur_dir.iterdir(), key=lambda p: p.name)
+        except PermissionError:
+            if cur_dir == root_dir:
+                raise
+            continue
+        except OSError:
+            continue
+
+        dirs_to_push: list[Path] = []
+        for entry in entries:
+            if entry.is_symlink():
+                continue
+            try:
+                rel_posix = entry.relative_to(root_dir).as_posix()
+                real = entry.resolve(strict=True)
+                if not real.is_relative_to(root_real):
+                    continue
+            except (OSError, ValueError):
+                continue
+
+            if any(matches_ignore_pattern(rel_posix, pat) for pat in ignore_patterns):
+                continue
+
+            if entry.is_dir():
+                dirs_to_push.append(entry)
+            elif entry.is_file():
+                if not any(match_posix_glob(rel_posix, pat) for pat in glob_patterns):
+                    continue
+                try:
+                    if real.stat().st_size > max_bytes:
+                        continue
+                except OSError:
+                    continue
+                results.append((real, rel_posix))
+                if len(results) >= max_files:
+                    return results
+
+        # Push in reverse order so sorted traversal remains depth-first ascending.
+        stack.extend(reversed(dirs_to_push))
+    return results
 
 
 def safe_iter_markdown(

@@ -162,7 +162,19 @@ def _cmd_sync(args: argparse.Namespace) -> int:
     from .sync import run_sync
 
     cfg = load_config(args.home)
-    res = run_sync(cfg, scope=args.scope, dry_run=args.dry_run, force=args.force, warn=_warn)
+    try:
+        res = run_sync(
+            cfg,
+            scope=args.scope,
+            collection=args.collection or None,
+            no_embed=args.no_embed,
+            dry_run=args.dry_run,
+            force=args.force,
+            warn=_warn,
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
     if args.json:
         import json
 
@@ -227,17 +239,27 @@ def _cmd_search(args: argparse.Namespace) -> int:
     import time
 
     from .fs_atomic import find_git_context, sha256_text
-    from .store import connect_ro, expand_doc_context, search_filtered, search_fts
+    from .retrieval import search_hybrid
+    from .store import connect_ro
     from .sync import maybe_auto_sync
     from .text_utils import fence_untrusted, normalize_tags, parse_since_cutoff
 
     t0 = time.monotonic()
     cfg = load_config(args.home)
     query = (args.query_pos or args.query or "").strip()
+    collection = (args.collection or "").strip() or None
+    if collection is not None and args.scope in ("memory", "session"):
+        print(f"Error: --collection '{collection}' cannot be combined with --scope {args.scope}.", file=sys.stderr)
+        return 2
+    effective_scope = "reference" if collection is not None else args.scope
+
     req_tags = normalize_tags(args.tags or "")
-    has_filters = any([req_tags, args.type, args.status, args.origin, args.since])
+    has_filters = any([req_tags, args.type, args.status, args.origin, args.since, collection])
     if not query and not has_filters:
-        print("Error: provide a search query or at least one filter (--tags/--type/--status/--origin/--since)", file=sys.stderr)
+        print(
+            "Error: provide a search query or at least one filter (--tags/--type/--status/--origin/--since/--collection)",
+            file=sys.stderr,
+        )
         return 2
 
     if args.since:
@@ -247,47 +269,41 @@ def _cmd_search(args: argparse.Namespace) -> int:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
 
-    if not args.no_sync:
-        sync_scope = "all" if args.scope in ("all", "session") else "memory"
+    if not args.no_sync and effective_scope != "reference":
+        sync_scope = "all" if effective_scope in ("all", "session") else "memory"
         maybe_auto_sync(cfg, scope=sync_scope, warn=_warn)
 
     git_ctx = find_git_context()
     repo_key = sha256_text(str(git_ctx[1].resolve()))[:8] if git_ctx else ""
 
     conn = connect_ro(cfg.db_path, busy_timeout_ms=1000)
+    retrieval_mode = "fts"
+    fallback_reason = ""
     if conn is None:
         hits: list[dict[str, Any]] = []
     else:
         try:
-            filter_kw = {
-                "card_type": args.type or None,
-                "status": args.status or None,
-                "origin": args.origin or None,
-                "since": args.since or None,
-            }
-            if not query:
-                hits = search_filtered(
-                    conn,
-                    scope=args.scope,
-                    tags=req_tags,
-                    limit=args.limit,
-                    current_repo_key=repo_key,
-                    **filter_kw,
-                )
-            else:
-                hits = search_fts(
-                    conn,
-                    query,
-                    scope=args.scope,
-                    tags=req_tags,
-                    limit=args.limit,
-                    current_repo_key=repo_key,
-                    collapse_docs=not args.all_chunks,
-                    **filter_kw,
-                )
-            if args.expand:
-                for hit in hits:
-                    hit["expanded_text"] = expand_doc_context(conn, hit["doc_id"], hit.get("chunk_idx", 0))
+            search_res = search_hybrid(
+                conn,
+                cfg,
+                query,
+                scope=effective_scope,
+                tags=req_tags,
+                card_type=args.type or None,
+                status=args.status or None,
+                origin=args.origin or None,
+                since=args.since or None,
+                collection=collection,
+                included_collections=cfg.included_collection_names,
+                limit=args.limit,
+                expand=args.expand,
+                collapse_docs=not args.all_chunks,
+                current_repo_key=repo_key,
+                no_hybrid=args.no_hybrid,
+            )
+            hits = search_res["hits"]
+            retrieval_mode = str(search_res["retrieval_mode"])
+            fallback_reason = str(search_res.get("fallback_reason") or "")
         except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
@@ -296,10 +312,19 @@ def _cmd_search(args: argparse.Namespace) -> int:
 
     elapsed_ms = round((time.monotonic() - t0) * 1000, 1)
     if args.json:
-        print(json.dumps({"total": len(hits), "elapsed_ms": elapsed_ms, "results": hits}, ensure_ascii=False, indent=2))
+        payload: dict[str, Any] = {
+            "total": len(hits),
+            "elapsed_ms": elapsed_ms,
+            "retrieval_mode": retrieval_mode,
+            "results": hits,
+        }
+        if fallback_reason:
+            payload["fallback_reason"] = fallback_reason
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
-    print(f"Found {len(hits)} result(s) ({elapsed_ms} ms)")
+    mode_tag = f" [mode={retrieval_mode}]" if retrieval_mode != "fts" else ""
+    print(f"Found {len(hits)} result(s){mode_tag} ({elapsed_ms} ms)")
     nonce = secrets.token_hex(6)
     for idx, h in enumerate(hits, 1):
         tags_str = ", ".join(h["tags"]) if h["tags"] else "-"
@@ -320,7 +345,14 @@ def _cmd_search(args: argparse.Namespace) -> int:
         body = h.get("expanded_text") or h.get("text") or ""
         snippet = body if args.expand else (body[:320] + ("..." if len(body) > 320 else ""))
         if not args.raw_output:
-            trust = "project-repo" if h["origin"] == "project" else ("session-log" if h["scope"] == "session" else "global-user")
+            if h["origin"] == "project":
+                trust = "project-repo"
+            elif h["scope"] == "session":
+                trust = "session-log"
+            elif h["scope"] == "reference":
+                trust = "reference-collection"
+            else:
+                trust = "global-user"
             snippet = fence_untrusted(str(h["doc_id"]), snippet, trust=trust, nonce=nonce)
         for line in snippet.splitlines():
             print(f"    | {line}")
@@ -732,6 +764,7 @@ def _cmd_handoff(args: argparse.Namespace) -> int:
 
 
 def _cmd_show(args: argparse.Namespace) -> int:
+    from .fs_atomic import check_confined_path
     from .store import connect_ro, resolve_document
     from .text_utils import normalize_aliases, parse_frontmatter, parse_json_str_list
 
@@ -748,7 +781,8 @@ def _cmd_show(args: argparse.Namespace) -> int:
         row_keys = set(row.keys())
         aliases = normalize_aliases(parse_json_str_list(row["aliases"])) if "aliases" in row_keys else []
         p = Path(str(row["path"]))
-        if str(row["scope"]) == "memory" and p.is_file() and not p.is_symlink():
+        scope = str(row["scope"])
+        if scope == "memory" and p.is_file() and not p.is_symlink():
             raw = p.read_text(encoding="utf-8")
             meta, _ = parse_frontmatter(raw)
             if "aliases" in meta:
@@ -757,6 +791,26 @@ def _cmd_show(args: argparse.Namespace) -> int:
             if aliases:
                 print(f"\nAliases: {', '.join(aliases)}")
             return 0
+        if scope == "reference":
+            if p.is_symlink():
+                print(f"Error: Refusing symlink target: {p}", file=sys.stderr)
+                return 2
+            col = cfg.collections.get(str(row["source"] or ""))
+            if col is None:
+                print(f"Error: Reference collection '{row['source']}' is not configured.", file=sys.stderr)
+                return 2
+            if p.exists():
+                try:
+                    check_confined_path(p, col.path)
+                except OSError as exc:
+                    print(f"Error: {exc}", file=sys.stderr)
+                    return 2
+                if p.is_file() and p.stat().st_size <= col.max_bytes:
+                    raw = p.read_text(encoding="utf-8", errors="replace")
+                    print(raw.rstrip())
+                    if aliases:
+                        print(f"\nAliases: {', '.join(aliases)}")
+                    return 0
         chunks = conn.execute(
             "SELECT raw_text FROM chunks WHERE doc_id = ? ORDER BY chunk_idx ASC",
             (row["doc_id"],),
@@ -774,15 +828,71 @@ def _cmd_show(args: argparse.Namespace) -> int:
 def _cmd_ls(args: argparse.Namespace) -> int:
     import json
 
-    from .store import connect_ro, search_by_tags
+    from .store import connect_ro, list_registered_projects, search_by_tags
     from .text_utils import normalize_tags
 
+    if args.include_archived and not args.protected_sessions:
+        print("Error: --include-archived requires --protected-sessions.", file=sys.stderr)
+        return 2
+
     cfg = load_config(args.home)
+    collection = (args.collection or "").strip() or None
+    if args.protected_sessions:
+        if collection is not None:
+            print("Error: --collection cannot be combined with --protected-sessions.", file=sys.stderr)
+            return 2
+        from .sources import collect_protected_sessions_detail
+
+        conn = connect_ro(cfg.db_path, busy_timeout_ms=500)
+        try:
+            trusted = list_registered_projects(conn, trusted_only=True) if conn else []
+        finally:
+            if conn is not None:
+                conn.close()
+        items = collect_protected_sessions_detail(cfg, trusted, include_archived=args.include_archived)
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "include_archived": args.include_archived,
+                        "count": len(items),
+                        "protected_sessions": items,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 0
+        for item in items:
+            print(item["source_session"])
+        return 0
+
+    if collection is not None and args.scope in ("memory", "session"):
+        print(f"Error: --collection '{collection}' cannot be combined with --scope {args.scope}.", file=sys.stderr)
+        return 2
+    effective_scope = "reference" if collection is not None else args.scope
+
     req_tags = normalize_tags(args.tags or "")
     conn = connect_ro(cfg.db_path, busy_timeout_ms=500)
-    hits = search_by_tags(conn, args.scope, req_tags, limit=args.limit) if conn else []
-    if conn:
-        conn.close()
+    try:
+        hits = (
+            search_by_tags(
+                conn,
+                effective_scope,
+                req_tags,
+                limit=args.limit,
+                collection=collection,
+                included_collections=cfg.included_collection_names,
+            )
+            if conn
+            else []
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    finally:
+        if conn:
+            conn.close()
     if args.json:
         print(json.dumps({"total": len(hits), "items": hits}, ensure_ascii=False, indent=2))
         return 0
@@ -1015,10 +1125,11 @@ def build_parser() -> argparse.ArgumentParser:
     s_add.add_argument("--json", action="store_true")
     s_add.set_defaults(func=_cmd_add)
 
-    s_search = sub.add_parser("search", help="Search memories and sessions via local FTS5 + anti-rot demotion.")
+    s_search = sub.add_parser("search", help="Search memories, sessions, and collections via local FTS5 + anti-rot demotion.")
     s_search.add_argument("query_pos", nargs="?", default="", help="Search query string.")
     s_search.add_argument("-q", "--query", default="", help="Alias for positional search query.")
-    s_search.add_argument("--scope", choices=["memory", "session", "all"], default="all")
+    s_search.add_argument("--scope", choices=["memory", "session", "reference", "all"], default="all")
+    s_search.add_argument("--collection", default="", help="Restrict search to a configured reference collection name.")
     s_search.add_argument("--tags", default="")
     s_search.add_argument("--type", default="", help="Filter by card type (e.g. pitfall, rule) or session source.")
     s_search.add_argument(
@@ -1038,6 +1149,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_search.add_argument("--expand", action="store_true")
     s_search.add_argument("--all-chunks", action="store_true", help="Show all matching chunks instead of collapsing per doc.")
     s_search.add_argument("--no-sync", action="store_true")
+    s_search.add_argument("--no-hybrid", action="store_true", help="Force offline FTS5 search even when hybrid retrieval is enabled.")
     s_search.add_argument("--raw-output", action="store_true")
     s_search.add_argument("--json", action="store_true")
     s_search.set_defaults(func=_cmd_search)
@@ -1138,10 +1250,21 @@ def build_parser() -> argparse.ArgumentParser:
     s_show.add_argument("id")
     s_show.set_defaults(func=_cmd_show)
 
-    s_ls = sub.add_parser("ls", aliases=["list"], help="List indexed memories or sessions by scope/tags.")
-    s_ls.add_argument("--scope", choices=["memory", "session", "all"], default="memory")
+    s_ls = sub.add_parser("ls", aliases=["list"], help="List indexed memories, sessions, or reference docs by scope/tags.")
+    s_ls.add_argument("--scope", choices=["memory", "session", "reference", "all"], default="memory")
+    s_ls.add_argument("--collection", default="", help="Filter reference documents by collection name.")
     s_ls.add_argument("--tags", default="")
     s_ls.add_argument("-l", "--limit", type=int, default=20)
+    s_ls.add_argument(
+        "--protected-sessions",
+        action="store_true",
+        help="List source_session IDs referenced by active memory cards on disk.",
+    )
+    s_ls.add_argument(
+        "--include-archived",
+        action="store_true",
+        help="Include superseded/deprecated/archived cards (only with --protected-sessions).",
+    )
     s_ls.add_argument("--json", action="store_true")
     s_ls.set_defaults(func=_cmd_ls)
 
@@ -1191,8 +1314,10 @@ def build_parser() -> argparse.ArgumentParser:
     s_warm.add_argument("--explain", action="store_true")
     s_warm.set_defaults(func=_cmd_warmup)
 
-    s_sync = sub.add_parser("sync", help="Incrementally index global/trusted memories and sessions.")
-    s_sync.add_argument("--scope", choices=["memory", "session", "all"], default="all")
+    s_sync = sub.add_parser("sync", help="Incrementally index global/trusted memories, sessions, and collections.")
+    s_sync.add_argument("--scope", choices=["memory", "session", "reference", "all"], default="all")
+    s_sync.add_argument("--collection", default="", help="Sync only a specific configured reference collection.")
+    s_sync.add_argument("--no-embed", action="store_true", help="Skip embedding computation during sync.")
     s_sync.add_argument("--dry-run", action="store_true")
     s_sync.add_argument("--force", action="store_true")
     s_sync.add_argument("--json", action="store_true")

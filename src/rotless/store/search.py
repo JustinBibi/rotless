@@ -193,7 +193,7 @@ def _build_hit(doc_row: sqlite3.Row, chunk_row: sqlite3.Row | None, score: float
     }
 
 
-def _dedupe_worktree_hits(
+def dedupe_worktree_hits(
     hits: list[dict[str, Any]],
     current_repo_key: str,
     limit: int,
@@ -242,7 +242,7 @@ def _dedupe_worktree_hits(
     return ordered[:limit]
 
 
-def _collapse_by_doc(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def collapse_by_doc(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Keep the highest-scoring chunk per doc_id while recording matched chunk count."""
     best_by_doc: dict[str, dict[str, Any]] = {}
     counts: dict[str, int] = {}
@@ -258,15 +258,40 @@ def _collapse_by_doc(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return ordered
 
 
+def build_scope_where_clause(
+    scope: str = "all",
+    *,
+    collection: str | None = None,
+    included_collections: frozenset[str] | None = None,
+) -> tuple[str, tuple[Any, ...]]:
+    """Build SQL WHERE predicate and params for scope, collection, and include_in_all rules."""
+    clean_col = collection.strip() if (collection and collection.strip()) else None
+    clean_scope = (scope or "all").strip().lower()
+    if clean_col is not None:
+        if clean_scope in ("memory", "session"):
+            raise ValueError(f"--collection '{clean_col}' cannot be used with --scope '{clean_scope}'.")
+        return "d.scope = 'reference' AND LOWER(d.source) = LOWER(?)", (clean_col,)
+    if clean_scope == "all":
+        inc = sorted({c.strip().lower() for c in (included_collections or frozenset()) if c.strip()})
+        if not inc:
+            return "d.scope IN ('memory', 'session')", ()
+        placeholders = ", ".join("?" for _ in inc)
+        return (
+            f"(d.scope IN ('memory', 'session') OR (d.scope = 'reference' AND LOWER(d.source) IN ({placeholders})))",
+            tuple(inc),
+        )
+    if clean_scope in ("memory", "session", "reference"):
+        return "d.scope = ?", (clean_scope,)
+    raise ValueError(f"Invalid scope '{scope}'; expected all, memory, session, or reference.")
+
+
 def _normalize_filter_params(
     *,
-    scope: str = "all",
     card_type: str | None = None,
     status: str | None = None,
     origin: str | None = None,
     since: str | None = None,
-) -> tuple[str | None, str | None, str | None, str | None, str | None]:
-    scope_val = None if scope == "all" else scope
+) -> tuple[str | None, str | None, str | None, str | None]:
     type_val = card_type.strip() if (card_type and card_type.strip()) else None
     status_val: str | None = None
     if status and status.strip():
@@ -277,7 +302,7 @@ def _normalize_filter_params(
         status_val = clean_status
     origin_val = normalize_origin_filter(origin)
     since_val = parse_since_cutoff(since) if (since and since.strip()) else None
-    return scope_val, type_val, status_val, origin_val, since_val
+    return type_val, status_val, origin_val, since_val
 
 
 def _run_fts_pass_counted(
@@ -291,33 +316,39 @@ def _run_fts_pass_counted(
     status: str | None = None,
     origin: str | None = None,
     since: str | None = None,
+    collection: str | None = None,
+    included_collections: frozenset[str] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
-    scope_val, type_val, status_val, origin_val, since_val = _normalize_filter_params(
-        scope=scope,
+    scope_sql, scope_params = build_scope_where_clause(
+        scope,
+        collection=collection,
+        included_collections=included_collections,
+    )
+    type_val, status_val, origin_val, since_val = _normalize_filter_params(
         card_type=card_type,
         status=status,
         origin=origin,
         since=since,
     )
-    sql = """
+    # scope_sql only embeds static '?' placeholders; all filter values are bound via params.
+    sql = f"""
         SELECT f.rowid AS chunk_id, bm25(chunks_fts, 1.0, 1.5, 2.0) AS rank_score,
                c.chunk_idx, c.turn_start, c.turn_end, c.timestamp, c.raw_text, d.*
         FROM chunks_fts f
         JOIN chunks c ON c.chunk_id = f.rowid
         JOIN documents d ON d.doc_id = c.doc_id
         WHERE chunks_fts MATCH ?
-          AND (? IS NULL OR d.scope = ?)
+          AND {scope_sql}
           AND (? IS NULL OR LOWER(d.source) = LOWER(?))
           AND (? IS NULL OR LOWER(d.status) = LOWER(?))
           AND (? IS NULL OR d.origin = ?)
           AND (? IS NULL OR d.updated_at >= ?)
         ORDER BY rank_score ASC
         LIMIT ?
-    """
+    """  # noqa: S608
     params = (
         match_expr,
-        scope_val,
-        scope_val,
+        *scope_params,
         type_val,
         type_val,
         status_val,
@@ -358,6 +389,8 @@ def _run_fts_pass(
     status: str | None = None,
     origin: str | None = None,
     since: str | None = None,
+    collection: str | None = None,
+    included_collections: frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
     hits, _ = _run_fts_pass_counted(
         conn,
@@ -369,6 +402,8 @@ def _run_fts_pass(
         status=status,
         origin=origin,
         since=since,
+        collection=collection,
+        included_collections=included_collections,
     )
     return hits
 
@@ -381,17 +416,17 @@ def _query_fts_stage(
     cand_limit: int,
     target_count: int,
     collapse_docs: bool,
-    filter_kw: dict[str, str | None],
+    filter_kw: dict[str, Any],
 ) -> list[dict[str, Any]]:
     hits, raw_count = _run_fts_pass_counted(conn, match_expr, scope, req_tags, cand_limit, **filter_kw)
     if collapse_docs:
-        hits = _collapse_by_doc(hits)
+        hits = collapse_by_doc(hits)
     # Mitigate tag starvation when post-SQL tag filtering drops most of a saturated FTS window.
     if req_tags and raw_count >= cand_limit and len(hits) < target_count:
         expanded_limit = max(cand_limit * 4, 300)
         hits, _ = _run_fts_pass_counted(conn, match_expr, scope, req_tags, expanded_limit, **filter_kw)
         if collapse_docs:
-            hits = _collapse_by_doc(hits)
+            hits = collapse_by_doc(hits)
     return hits
 
 
@@ -408,6 +443,8 @@ def search_fts(
     status: str | None = None,
     origin: str | None = None,
     since: str | None = None,
+    collection: str | None = None,
+    included_collections: frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Run AND-first/OR-fallback FTS5 BM25 search with SQL-pushed filters and anti-rot demotion."""
     and_expr, or_expr = build_fts_queries(query)
@@ -415,15 +452,17 @@ def search_fts(
         return []
     req_tags = tags or []
     cand_limit = max(limit * 6, 50)
-    filter_kw = {
+    filter_kw: dict[str, Any] = {
         "card_type": card_type,
         "status": status,
         "origin": origin,
         "since": since,
+        "collection": collection,
+        "included_collections": included_collections,
     }
 
     raw_and = _query_fts_stage(conn, and_expr, scope, req_tags, cand_limit, limit, collapse_docs, filter_kw)
-    primary = _dedupe_worktree_hits(raw_and, current_repo_key, limit, collapse_docs=collapse_docs)
+    primary = dedupe_worktree_hits(raw_and, current_repo_key, limit, collapse_docs=collapse_docs)
 
     if len(primary) >= limit or or_expr == and_expr:
         return primary[:limit]
@@ -445,7 +484,7 @@ def search_fts(
             continue
         rem_candidates.append(hit)
 
-    fallback = _dedupe_worktree_hits(
+    fallback = dedupe_worktree_hits(
         rem_candidates,
         current_repo_key,
         limit - len(primary),
@@ -463,31 +502,37 @@ def search_filtered(
     status: str | None = None,
     origin: str | None = None,
     since: str | None = None,
+    collection: str | None = None,
+    included_collections: frozenset[str] | None = None,
     limit: int = 10,
     current_repo_key: str = "",
 ) -> list[dict[str, Any]]:
     """Return documents matching SQL metadata filters and required tags, ordered by updated_at DESC."""
     req_tags = tags or []
-    scope_val, type_val, status_val, origin_val, since_val = _normalize_filter_params(
-        scope=scope,
+    scope_sql, scope_params = build_scope_where_clause(
+        scope,
+        collection=collection,
+        included_collections=included_collections,
+    )
+    type_val, status_val, origin_val, since_val = _normalize_filter_params(
         card_type=card_type,
         status=status,
         origin=origin,
         since=since,
     )
-    sql = """
+    # scope_sql only embeds static '?' placeholders; all filter values are bound via params.
+    sql = f"""
         SELECT d.*
         FROM documents d
-        WHERE (? IS NULL OR d.scope = ?)
+        WHERE {scope_sql}
           AND (? IS NULL OR LOWER(d.source) = LOWER(?))
           AND (? IS NULL OR LOWER(d.status) = LOWER(?))
           AND (? IS NULL OR d.origin = ?)
           AND (? IS NULL OR d.updated_at >= ?)
         ORDER BY d.updated_at DESC
-    """
+    """  # noqa: S608
     params = (
-        scope_val,
-        scope_val,
+        *scope_params,
         type_val,
         type_val,
         status_val,
@@ -552,12 +597,17 @@ def search_by_tags(
     tags: list[str] | None = None,
     limit: int = 10,
     current_repo_key: str = "",
+    *,
+    collection: str | None = None,
+    included_collections: frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Return documents matching all required tags, ordered by updated_at DESC."""
     return search_filtered(
         conn,
         scope=scope,
         tags=tags,
+        collection=collection,
+        included_collections=included_collections,
         limit=limit,
         current_repo_key=current_repo_key,
     )

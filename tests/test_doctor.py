@@ -65,7 +65,7 @@ def test_doctor_healthy_baseline_and_cli_flags(
     assert main(["--home", str(cfg.data_dir), "doctor", "--json"]) == 0
     parsed = json.loads(capsys.readouterr().out)
     assert parsed["is_healthy"] is True
-    assert len(parsed["checks"]) == 7
+    assert len(parsed["checks"]) == 9
 
 
 def test_doctor_detects_and_fixes_fts5_corruption_dry_run_vs_apply(

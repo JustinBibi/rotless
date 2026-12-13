@@ -9,16 +9,18 @@ import shutil
 import sqlite3
 import stat
 import tomllib
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .config import RotlessConfig, find_unknown_config_keys
+from .config import RotlessConfig, find_unknown_config_keys, parse_collections_config, parse_retrieval_config
 from .fs_atomic import file_lock, find_git_context, resolve_project_memories_dir
 from .store import (
     SCHEMA_VERSION,
     connect_ro,
     connect_rw,
+    get_embedding_coverage,
     list_registered_projects,
     remove_registered_project,
 )
@@ -525,6 +527,163 @@ def _check_session_sources(home: Path, custom_home: bool) -> dict[str, Any]:
     )
 
 
+def _check_collections(cfg: RotlessConfig) -> dict[str, Any]:
+    config_warnings: list[str] = []
+    unknown_keys: list[str] = []
+    if cfg.config_path.is_file() and not cfg.config_path.is_symlink():
+        try:
+            raw = tomllib.loads(cfg.config_path.read_text(encoding="utf-8"))
+            _, config_warnings = parse_collections_config(raw)
+            unknown_keys = [k for k in find_unknown_config_keys(raw) if k.startswith("[collections.")]
+        except (OSError, tomllib.TOMLDecodeError):
+            pass
+
+    symlinks: list[dict[str, str]] = []
+    unreadable: list[dict[str, str]] = []
+    for col in cfg.collections.values():
+        if col.path.is_symlink():
+            symlinks.append({"collection": col.name, "path": str(col.path)})
+            continue
+        if not col.path.exists():
+            unreadable.append({"collection": col.name, "path": str(col.path), "reason": "path does not exist"})
+            continue
+        if not col.path.is_dir():
+            unreadable.append({"collection": col.name, "path": str(col.path), "reason": "not a directory"})
+            continue
+        try:
+            with os.scandir(col.path) as it:
+                next(it, None)
+        except OSError as exc:
+            unreadable.append({"collection": col.name, "path": str(col.path), "reason": str(exc)})
+
+    details = {
+        "configured": sorted(cfg.collections),
+        "symlinks": symlinks,
+        "unreadable": unreadable,
+        "config_warnings": config_warnings,
+        "unknown_keys": unknown_keys,
+    }
+    if symlinks:
+        return _make_check(
+            "collections",
+            "fail",
+            f"Symlink detected on collection root(s): {', '.join(s['collection'] for s in symlinks)}",
+            details=details,
+            remediation="Point [collections.<name>].path to a real directory instead of a symlink.",
+        )
+    issues = len(unreadable) + len(config_warnings) + len(unknown_keys)
+    if issues:
+        parts: list[str] = []
+        if unreadable:
+            parts.append(f"{len(unreadable)} missing/unreadable collection path(s)")
+        if config_warnings or unknown_keys:
+            parts.append(f"{len(config_warnings) + len(unknown_keys)} invalid/unknown collection config item(s)")
+        return _make_check(
+            "collections",
+            "warn",
+            "; ".join(parts),
+            details=details,
+            remediation="Fix [collections.<name>] entries in config.toml.",
+        )
+    if not cfg.collections:
+        return _make_check("collections", "pass", "No external collections configured.", details=details)
+    return _make_check(
+        "collections",
+        "pass",
+        f"{len(cfg.collections)} external collection(s) readable.",
+        details=details,
+    )
+
+
+def _check_retrieval(cfg: RotlessConfig, sqlite_check: dict[str, Any]) -> dict[str, Any]:
+    ret = cfg.retrieval
+    has_forbidden_key = ret.has_forbidden_api_key
+    raw_warnings: list[str] = []
+    if cfg.config_path.is_file() and not cfg.config_path.is_symlink():
+        try:
+            raw = tomllib.loads(cfg.config_path.read_text(encoding="utf-8"))
+            _, raw_warnings, raw_errors = parse_retrieval_config(raw)
+            if raw_errors:
+                has_forbidden_key = True
+        except (OSError, tomllib.TOMLDecodeError):
+            pass
+
+    if has_forbidden_key:
+        return _make_check(
+            "retrieval",
+            "fail",
+            "Forbidden raw 'api_key' detected in [retrieval*] config; only 'api_key_env' is permitted.",
+            details={"mode": ret.mode, "has_forbidden_api_key": True},
+            remediation="Remove raw 'api_key' from config.toml and use 'api_key_env' instead.",
+        )
+
+    if ret.mode != "hybrid":
+        if raw_warnings:
+            return _make_check(
+                "retrieval",
+                "warn",
+                "; ".join(raw_warnings),
+                details={"mode": ret.mode, "warnings": raw_warnings},
+                remediation="Fix [retrieval] settings in config.toml.",
+            )
+        return _make_check(
+            "retrieval",
+            "pass",
+            "Hybrid retrieval disabled; offline FTS5 mode.",
+            details={"mode": "fts"},
+        )
+
+    warnings = list(raw_warnings)
+    emb = ret.embedding
+    parsed_emb = urllib.parse.urlparse(emb.base_url.strip())
+    if parsed_emb.scheme.lower() not in ("http", "https") or not parsed_emb.netloc:
+        warnings.append(f"Invalid [retrieval.embedding].base_url: '{emb.base_url}'.")
+    if emb.api_key_env and not os.environ.get(emb.api_key_env, "").strip():
+        warnings.append(f"Embedding API key env var '{emb.api_key_env}' is not set.")
+
+    if ret.rerank.enabled:
+        parsed_rk = urllib.parse.urlparse(ret.rerank.base_url.strip())
+        if parsed_rk.scheme.lower() not in ("http", "https") or not parsed_rk.netloc:
+            warnings.append(f"Invalid [retrieval.rerank].base_url: '{ret.rerank.base_url}'.")
+        if ret.rerank.api_key_env and not os.environ.get(ret.rerank.api_key_env, "").strip():
+            warnings.append(f"Rerank API key env var '{ret.rerank.api_key_env}' is not set.")
+
+    embedded, eligible = 0, 0
+    if not sqlite_check["details"].get("missing") and not sqlite_check["details"].get("corrupt") and not sqlite_check["details"].get("symlink"):
+        conn = connect_ro(cfg.db_path, busy_timeout_ms=500)
+        if conn is not None:
+            try:
+                embedded, eligible = get_embedding_coverage(conn, emb.model, ret.scopes)
+            except sqlite3.Error:
+                pass
+            finally:
+                conn.close()
+
+    details = {
+        "mode": "hybrid",
+        "model": emb.model,
+        "scopes": list(ret.scopes),
+        "embedded_chunks": embedded,
+        "eligible_chunks": eligible,
+        "rerank_enabled": ret.rerank.enabled,
+        "warnings": warnings,
+    }
+    if warnings:
+        return _make_check(
+            "retrieval",
+            "warn",
+            f"Hybrid retrieval warnings ({embedded}/{eligible} chunks embedded): {'; '.join(warnings)}",
+            details=details,
+            remediation="Verify [retrieval] endpoint URLs and api_key_env environment variables.",
+        )
+    return _make_check(
+        "retrieval",
+        "pass",
+        f"Hybrid retrieval configured (model={emb.model}, coverage={embedded}/{eligible} chunks).",
+        details=details,
+    )
+
+
 def run_doctor(
     cfg: RotlessConfig,
     *,
@@ -540,6 +699,8 @@ def run_doctor(
     proj_check = _check_trusted_projects(cfg, sqlite_check)
     agent_check = _check_agent_integrations(eff_home, cwd)
     sess_check = _check_session_sources(eff_home, custom_home=home is not None)
+    col_check = _check_collections(cfg)
+    ret_check = _check_retrieval(cfg, sqlite_check)
 
     checks = [
         cfg_check,
@@ -549,6 +710,8 @@ def run_doctor(
         proj_check,
         agent_check,
         sess_check,
+        col_check,
+        ret_check,
     ]
     fail_count = sum(1 for c in checks if c["status"] == "fail")
     warn_count = sum(1 for c in checks if c["status"] == "warn")

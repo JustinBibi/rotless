@@ -8,36 +8,29 @@
 - **`v0.2.0` / `v0.2.1` — Hardening & Lifecycle**: Direct-disk warmup reads, exact-path auto-sync deletion detection, AND-first search folding, `verify` / `promote` / `lint --fix`, `llms.txt` onboarding, and PyPI Trusted Publishing.
 - **`v0.3.0` — Core Loop & Anti-Rot 2.0**: `lint` security auditing (`leaked_secrets`, `workstation_paths`, `--format github`), `review` agent closure (`--mark`, `--from-candidate`, `--project`/`--source`, smart `[s]upersede`), `edit` / `archive`, zero-dependency code-anchor drift detection (`anchors`), context-aware `warmup` scoring (`priority`, `cwd`/anchors, `--git-diff`, Schema v2), and idempotent template refresh on `init`.
 - **`v0.4.0` — Ecosystem, Migration & Diagnostics**: Zero-dependency stdio JSON-RPC 2.0 MCP server (`rotless mcp`, 5 read-only + 3 guarded write tools, `--read-only`, `--print-config`), bidirectional static-rule migration (`rotless import` / `rotless export` with loop-immune fenced markers), read-only & conservative `--fix` infrastructure diagnostics (`rotless doctor`), card `aliases` (Schema v3 with `1.5x` BM25 weight), and multi-dimensional `search` filters (`--type`, `--status`, `--origin local|project|global`, `--since`). Detailed specification: [`docs/plans/v0.4.0-plan.md`](docs/plans/v0.4.0-plan.md).
+- **`v0.5.0` — Unified Local Knowledge & Optional Hybrid Retrieval**: Read-only external knowledge collections (`[collections]` / `--scope reference` / `--collection`, symlink-confined, `include_in_all = false` default, excluded from `warmup`/`maybe_auto_sync`), opt-in stdlib-only hybrid semantic retrieval (`Schema v4` `chunk_embeddings`, `embedder.py` + `retrieval.py` with RRF + `0.4x` anti-rot demotion + optional rerank + offline FTS5 fallback, `api_key_env`-only auth, non-loopback `redact_secrets`), and Session GC whitelist interop (`rotless ls --protected-sessions`). Detailed specification: [`docs/plans/v0.5.0-plan.md`](docs/plans/v0.5.0-plan.md).
 
 ---
 
-## Next Release: `v0.5.0` — Unified Local Knowledge & Optional Hybrid Retrieval
+## Next Patch: `v0.5.1` — Hybrid Retrieval Ergonomics & Cloud Rate-Limit Resilience
 
-Goal: Make `rotless` a complete single-engine personal & team knowledge base—covering engineering memories, cross-agent sessions, and external Markdown collections—while preserving zero third-party runtime dependencies and offline-first defaults.
+Focused follow-up to make cloud/hybrid embedding and reranking production-smooth without expanding dependencies:
 
-### 1. Read-Only External Knowledge Collections (`[collections]` / `--scope reference`)
-- Mount arbitrary local Markdown directories read-only in `config.toml` (e.g., personal bookmarks, Obsidian vaults, team RFCs/wikis) without ever mutating source files.
-- Reuse incremental content-hash sync, YAML frontmatter extraction (`title`, `tags`, `url`, `summary`), symlink confinement, and Nonce-Fenced retrieval output (`--scope reference` / `--collection <name>`).
-
-### 2. Optional Hybrid Semantic Retrieval (Opt-in, Zero Third-Party Deps)
-- Keep pure offline FTS5 + `aliases` as the zero-config default.
-- Provide an opt-in, stdlib-only (`urllib.request`) HTTP embedding and optional rerank adapter configurable in `config.toml`:
-  - **Local-first**: Native support for local OpenAI-compatible endpoints (Ollama, `llama.cpp`, LM Studio) for fully offline semantic search with zero API fees or rate limits.
-  - **Cloud-compatible**: Optional support for Jina / OpenAI embedding and rerank endpoints with automatic offline fallback to FTS5.
-- Combine FTS5 BM25 and vector similarity via Reciprocal Rank Fusion (RRF), layered with `rotless` anti-rot demotion (`stale`/`superseded` `0.4x`) and project/code-anchor boosts.
-
-### 3. Session GC Whitelist Interop (`--protected-sessions`)
-- Expose a read-only command/flag (e.g., `rotless ls --protected-sessions --json`) outputting all `source_session` references anchored by active memory cards, enabling external session garbage-collection scripts to preserve cited transcripts without coupling deletion logic into `rotless`.
+- **Resilient Incremental Embedding Sync**: Per-batch SQLite commit (checkpoint/resume on interruption), bounded HTTP `429` (`Retry-After` / exponential backoff) handling, and optional inter-batch pacing for cloud TPM limits.
+- **Per-Query Rerank Override**: Add `--rerank` / `--no-rerank` flags to `rotless search` (and `rerank` override on MCP `rotless_search`) so users can keep global reranking off for fast everyday queries and invoke it on demand when configured.
 
 ---
 
-## Later Backlog (`v0.6+`)
+## Backlog (`v0.6+`)
 
 Items deferred to keep releases focused and reviewable:
 
 - **Distillation & Interactive Cleanup**:
-  - Pair error clusters with subsequent resolution/fix turns in `trace_audit.py`.
+  - Pair error clusters with subsequent resolution/fix turns in `trace_audit.py` and structure `review` drafts around a **Cue – Lesson – Evidence** triplet (trigger context, actionable check, session/turn evidence), aligning `llms.txt` and agent skill templates accordingly.
   - `rotless lint --interactive` TUI walkthrough for stale notes, drifted anchors, and duplicates.
+- **Memory Efficacy & Anti-Pollution (`Anti-Rot 3.0`)**:
+  - Lightweight, local-only efficacy feedback (e.g., `rotless verify --verdict helped|no_effect|hurt` and local SQLite warmup-injection vs. feedback tracking without mutating Markdown prose) to surface high-injection, zero-impact cards during `rotless lint`.
+  - Optional `lint` quality checks for ungrounded cards (missing `source_session` / `anchors` evidence) to prevent low-signal context pollution while staying strictly offline and zero-dependency.
 - **Expanded Agent Ecosystem**:
   - Read-only Cursor local chat/composer session parser for `handoff` & `review`.
   - Additional `init` adapters (Gemini CLI, Windsurf, OpenCode, Cline) and lightweight `SessionEnd` / `Stop` sync hooks.

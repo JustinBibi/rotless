@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import os
+import re
 import sys
 import tomllib
 from dataclasses import dataclass, field
@@ -37,13 +39,26 @@ duplicate_threshold = 0.65
 max_pinned_warning = 5
 """
 
-_KNOWN_TOP_KEYS = frozenset({"config_version", "storage", "warmup", "review", "lint"})
+_KNOWN_TOP_KEYS = frozenset({"config_version", "storage", "warmup", "review", "lint", "collections", "retrieval"})
 _KNOWN_SECTION_KEYS: dict[str, frozenset[str]] = {
     "storage": frozenset({"data_dir", "session_ttl_days", "chunk_chars", "chunk_overlap"}),
     "warmup": frozenset({"enabled", "max_chars", "max_cards", "include_global_fallback", "git_diff_boost"}),
     "review": frozenset({"default_days", "max_items"}),
     "lint": frozenset({"duplicate_threshold", "max_pinned_warning"}),
+    "retrieval": frozenset(
+        {"mode", "scopes", "rrf_k", "fts_weight", "vector_weight", "max_vector_chunks", "embedding", "rerank"}
+    ),
 }
+_KNOWN_EMBEDDING_KEYS = frozenset(
+    {"provider", "base_url", "model", "api_key_env", "timeout_sec", "batch_size", "dimensions"}
+)
+_KNOWN_RERANK_KEYS = frozenset({"enabled", "base_url", "model", "api_key_env", "timeout_sec", "top_n"})
+_VALID_RETRIEVAL_MODES = frozenset({"fts", "hybrid"})
+_VALID_RETRIEVAL_SCOPES = frozenset({"memory", "session", "reference"})
+_KNOWN_COLLECTION_KEYS = frozenset({"path", "glob", "ignore", "include_in_all", "max_files", "max_bytes"})
+_COLLECTION_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+DEFAULT_COLLECTION_GLOB: tuple[str, ...] = ("**/*.md",)
+DEFAULT_COLLECTION_IGNORE: tuple[str, ...] = (".obsidian/**", ".trash/**", ".git/**", "node_modules/**")
 
 
 @dataclass(frozen=True)
@@ -84,6 +99,61 @@ class LintConfig:
 
 
 @dataclass(frozen=True)
+class CollectionConfig:
+    """Read-only external knowledge collection configuration."""
+
+    name: str
+    path: Path
+    glob: tuple[str, ...] = DEFAULT_COLLECTION_GLOB
+    ignore: tuple[str, ...] = DEFAULT_COLLECTION_IGNORE
+    include_in_all: bool = False
+    max_files: int = 5000
+    max_bytes: int = 262144
+
+
+@dataclass(frozen=True)
+class EmbeddingConfig:
+    """Optional OpenAI-compatible embedding endpoint configuration (env-var auth only)."""
+
+    provider: str = "openai-compatible"
+    base_url: str = "http://127.0.0.1:11434/v1"
+    model: str = "nomic-embed-text"
+    api_key_env: str = ""
+    timeout_sec: float = 10.0
+    batch_size: int = 32
+    dimensions: int = 0
+    has_forbidden_api_key: bool = False
+
+
+@dataclass(frozen=True)
+class RerankConfig:
+    """Optional rerank endpoint configuration (env-var auth only)."""
+
+    enabled: bool = False
+    base_url: str = ""
+    model: str = ""
+    api_key_env: str = ""
+    timeout_sec: float = 5.0
+    top_n: int = 20
+    has_forbidden_api_key: bool = False
+
+
+@dataclass(frozen=True)
+class RetrievalConfig:
+    """Retrieval mode (offline FTS5 default vs opt-in hybrid RRF + optional rerank)."""
+
+    mode: str = "fts"
+    scopes: tuple[str, ...] = ("memory", "reference")
+    rrf_k: int = 60
+    fts_weight: float = 1.0
+    vector_weight: float = 1.0
+    max_vector_chunks: int = 20000
+    embedding: EmbeddingConfig = field(default_factory=EmbeddingConfig)
+    rerank: RerankConfig = field(default_factory=RerankConfig)
+    has_forbidden_api_key: bool = False
+
+
+@dataclass(frozen=True)
 class RotlessConfig:
     """Resolved runtime configuration and filesystem paths."""
 
@@ -94,6 +164,12 @@ class RotlessConfig:
     warmup: WarmupConfig = field(default_factory=WarmupConfig)
     review: ReviewConfig = field(default_factory=ReviewConfig)
     lint: LintConfig = field(default_factory=LintConfig)
+    collections: dict[str, CollectionConfig] = field(default_factory=dict)
+    retrieval: RetrievalConfig = field(default_factory=RetrievalConfig)
+
+    @property
+    def included_collection_names(self) -> frozenset[str]:
+        return frozenset(col.name for col in self.collections.values() if col.include_in_all)
 
     @property
     def memories_dir(self) -> Path:
@@ -156,12 +232,117 @@ def find_unknown_config_keys(raw: dict[str, Any]) -> list[str]:
         if key not in _KNOWN_TOP_KEYS:
             unknown.append(str(key))
             continue
+        if key == "collections" and isinstance(val, dict):
+            for col_name, col_val in val.items():
+                if isinstance(col_val, dict):
+                    for sub_key in col_val:
+                        if sub_key not in _KNOWN_COLLECTION_KEYS:
+                            unknown.append(f"[collections.{col_name}].{sub_key}")
+            continue
+        if key == "retrieval" and isinstance(val, dict):
+            allowed = _KNOWN_SECTION_KEYS["retrieval"]
+            for sub_key, sub_val in val.items():
+                if sub_key == "api_key":
+                    continue
+                if sub_key not in allowed:
+                    unknown.append(f"[retrieval].{sub_key}")
+                elif sub_key == "embedding" and isinstance(sub_val, dict):
+                    for ek in sub_val:
+                        if ek != "api_key" and ek not in _KNOWN_EMBEDDING_KEYS:
+                            unknown.append(f"[retrieval.embedding].{ek}")
+                elif sub_key == "rerank" and isinstance(sub_val, dict):
+                    for rk in sub_val:
+                        if rk != "api_key" and rk not in _KNOWN_RERANK_KEYS:
+                            unknown.append(f"[retrieval.rerank].{rk}")
+            continue
         if key in _KNOWN_SECTION_KEYS and isinstance(val, dict):
             allowed = _KNOWN_SECTION_KEYS[key]
             for sub_key in val:
                 if sub_key not in allowed:
                     unknown.append(f"[{key}].{sub_key}")
     return unknown
+
+
+def _parse_str_list_field(
+    col_name: str,
+    field_name: str,
+    val: Any,
+    default: tuple[str, ...],
+    *,
+    allow_empty: bool,
+) -> tuple[tuple[str, ...] | None, str | None]:
+    if val is None:
+        return default, None
+    if not isinstance(val, list) or not all(isinstance(x, str) and x.strip() for x in val):
+        return None, f"[collections.{col_name}].{field_name} must be a list of non-empty strings."
+    items = tuple(x.strip() for x in val)
+    if not allow_empty and not items:
+        return None, f"[collections.{col_name}].{field_name} cannot be empty."
+    return items, None
+
+
+def parse_collections_config(raw: dict[str, Any]) -> tuple[dict[str, CollectionConfig], list[str]]:
+    """Validate and parse [collections.<name>] tables from global config.toml."""
+    cols_raw = raw.get("collections")
+    if cols_raw is None:
+        return {}, []
+    if not isinstance(cols_raw, dict):
+        return {}, ["[collections] must be a TOML table."]
+
+    parsed: dict[str, CollectionConfig] = {}
+    warnings: list[str] = []
+    for col_name, col_val in cols_raw.items():
+        if not isinstance(col_name, str) or not _COLLECTION_NAME_RE.match(col_name):
+            warnings.append(f"Invalid collection name '{col_name}' ignored.")
+            continue
+        if not isinstance(col_val, dict):
+            warnings.append(f"[collections.{col_name}] must be a TOML table.")
+            continue
+
+        raw_path = col_val.get("path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            warnings.append(f"[collections.{col_name}].path must be a non-empty string.")
+            continue
+        expanded = Path(raw_path.strip()).expanduser()
+        if not expanded.is_absolute():
+            warnings.append(f"[collections.{col_name}].path must be absolute (got '{raw_path}').")
+            continue
+
+        glob_pats, err = _parse_str_list_field(col_name, "glob", col_val.get("glob"), DEFAULT_COLLECTION_GLOB, allow_empty=False)
+        if err or glob_pats is None:
+            warnings.append(err or f"Invalid [collections.{col_name}].glob.")
+            continue
+
+        ignore_pats, err = _parse_str_list_field(col_name, "ignore", col_val.get("ignore"), DEFAULT_COLLECTION_IGNORE, allow_empty=True)
+        if err or ignore_pats is None:
+            warnings.append(err or f"Invalid [collections.{col_name}].ignore.")
+            continue
+
+        inc_all = col_val.get("include_in_all", False)
+        if not isinstance(inc_all, bool):
+            warnings.append(f"[collections.{col_name}].include_in_all must be a boolean.")
+            continue
+
+        max_files = col_val.get("max_files", 5000)
+        if isinstance(max_files, bool) or not isinstance(max_files, int) or max_files < 1:
+            warnings.append(f"[collections.{col_name}].max_files must be an integer >= 1.")
+            continue
+
+        max_bytes = col_val.get("max_bytes", 262144)
+        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 1:
+            warnings.append(f"[collections.{col_name}].max_bytes must be an integer >= 1.")
+            continue
+
+        parsed[col_name] = CollectionConfig(
+            name=col_name,
+            path=expanded,
+            glob=glob_pats,
+            ignore=ignore_pats,
+            include_in_all=inc_all,
+            max_files=max_files,
+            max_bytes=max_bytes,
+        )
+    return parsed, warnings
 
 
 def _warn_unknown_keys(raw: dict[str, Any], quiet: bool) -> None:
@@ -171,7 +352,108 @@ def _warn_unknown_keys(raw: dict[str, Any], quiet: bool) -> None:
         print(f"[rotless] WARN: unknown config key '{key}' ignored.", file=sys.stderr)
 
 
+def parse_retrieval_config(raw: dict[str, Any]) -> tuple[RetrievalConfig, list[str], list[str]]:
+    """Parse and validate [retrieval] config, returning (RetrievalConfig, warnings, security_errors)."""
+    ret_raw = raw.get("retrieval")
+    if ret_raw is None:
+        return RetrievalConfig(), [], []
+    if not isinstance(ret_raw, dict):
+        return RetrievalConfig(), ["[retrieval] must be a TOML table; using offline FTS5 defaults."], []
+
+    warnings: list[str] = []
+    errors: list[str] = []
+
+    top_forbidden = "api_key" in ret_raw
+    if top_forbidden:
+        errors.append("Forbidden raw 'api_key' in [retrieval]; only 'api_key_env' is permitted.")
+
+    raw_mode = str(ret_raw.get("mode", "fts")).strip().lower() or "fts"
+    if raw_mode not in _VALID_RETRIEVAL_MODES:
+        warnings.append(f"[retrieval].mode '{raw_mode}' is invalid (expected 'fts' or 'hybrid'); falling back to 'fts'.")
+        raw_mode = "fts"
+
+    raw_scopes = ret_raw.get("scopes")
+    if raw_scopes is None:
+        scopes: tuple[str, ...] = ("memory", "reference")
+    elif isinstance(raw_scopes, list) and all(isinstance(s, str) for s in raw_scopes):
+        clean_scopes = tuple(dict.fromkeys(s.strip().lower() for s in raw_scopes if s.strip().lower() in _VALID_RETRIEVAL_SCOPES))
+        bad_scopes = [s for s in raw_scopes if s.strip().lower() not in _VALID_RETRIEVAL_SCOPES]
+        if bad_scopes:
+            warnings.append(f"[retrieval].scopes ignored unsupported value(s): {', '.join(bad_scopes)}.")
+        scopes = clean_scopes or ("memory", "reference")
+    else:
+        warnings.append("[retrieval].scopes must be a list of strings; using ['memory', 'reference'].")
+        scopes = ("memory", "reference")
+
+    e_raw = ret_raw.get("embedding")
+    if e_raw is None:
+        e_dict: dict[str, Any] = {}
+    elif isinstance(e_raw, dict):
+        e_dict = e_raw
+    else:
+        warnings.append("[retrieval.embedding] must be a TOML table; using defaults.")
+        e_dict = {}
+
+    emb_forbidden = "api_key" in e_dict
+    if emb_forbidden:
+        errors.append("Forbidden raw 'api_key' in [retrieval.embedding]; only 'api_key_env' is permitted.")
+
+    emb_cfg = EmbeddingConfig(
+        provider=str(e_dict.get("provider") or "openai-compatible").strip() or "openai-compatible",
+        base_url=str(e_dict.get("base_url") or "http://127.0.0.1:11434/v1").strip() or "http://127.0.0.1:11434/v1",
+        model=str(e_dict.get("model") or "nomic-embed-text").strip() or "nomic-embed-text",
+        api_key_env=str(e_dict.get("api_key_env") or "").strip(),
+        timeout_sec=_as_float(e_dict.get("timeout_sec"), 10.0, minimum=0.1, maximum=300.0),
+        batch_size=_as_int(e_dict.get("batch_size"), 32, minimum=1),
+        dimensions=_as_int(e_dict.get("dimensions"), 0, minimum=0),
+        has_forbidden_api_key=emb_forbidden or top_forbidden,
+    )
+
+    rk_raw = ret_raw.get("rerank")
+    if rk_raw is None:
+        rk_dict: dict[str, Any] = {}
+    elif isinstance(rk_raw, dict):
+        rk_dict = rk_raw
+    else:
+        warnings.append("[retrieval.rerank] must be a TOML table; using defaults.")
+        rk_dict = {}
+
+    rk_forbidden = "api_key" in rk_dict
+    if rk_forbidden:
+        errors.append("Forbidden raw 'api_key' in [retrieval.rerank]; only 'api_key_env' is permitted.")
+
+    rk_enabled = rk_dict.get("enabled", False)
+    if not isinstance(rk_enabled, bool):
+        warnings.append("[retrieval.rerank].enabled must be a boolean; defaulting to false.")
+        rk_enabled = False
+
+    rk_cfg = RerankConfig(
+        enabled=rk_enabled,
+        base_url=str(rk_dict.get("base_url") or "").strip(),
+        model=str(rk_dict.get("model") or "").strip(),
+        api_key_env=str(rk_dict.get("api_key_env") or "").strip(),
+        timeout_sec=_as_float(rk_dict.get("timeout_sec"), 5.0, minimum=0.1, maximum=300.0),
+        top_n=_as_int(rk_dict.get("top_n"), 20, minimum=1),
+        has_forbidden_api_key=rk_forbidden or top_forbidden,
+    )
+
+    ret_cfg = RetrievalConfig(
+        mode=raw_mode,
+        scopes=scopes,
+        rrf_k=_as_int(ret_raw.get("rrf_k"), 60, minimum=1),
+        fts_weight=_as_float(ret_raw.get("fts_weight"), 1.0, minimum=0.0, maximum=100.0),
+        vector_weight=_as_float(ret_raw.get("vector_weight"), 1.0, minimum=0.0, maximum=100.0),
+        max_vector_chunks=_as_int(ret_raw.get("max_vector_chunks"), 20000, minimum=1),
+        embedding=emb_cfg,
+        rerank=rk_cfg,
+        has_forbidden_api_key=top_forbidden or emb_forbidden or rk_forbidden,
+    )
+    return ret_cfg, warnings, errors
+
+
 def _as_int(val: Any, default: int, minimum: int = 0) -> int:
+    if isinstance(val, bool):
+        return default
     try:
         parsed = int(val)
         return parsed if parsed >= minimum else default
@@ -180,9 +462,11 @@ def _as_int(val: Any, default: int, minimum: int = 0) -> int:
 
 
 def _as_float(val: Any, default: float, minimum: float = 0.0, maximum: float = 1.0) -> float:
+    if isinstance(val, bool):
+        return default
     try:
         parsed = float(val)
-        return parsed if minimum <= parsed <= maximum else default
+        return parsed if math.isfinite(parsed) and minimum <= parsed <= maximum else default
     except (TypeError, ValueError):
         return default
 
@@ -235,6 +519,15 @@ def load_config(home_override: str | Path | None = None, *, quiet: bool = False)
         duplicate_threshold=_as_float(l_raw.get("duplicate_threshold"), 0.65, minimum=0.1, maximum=1.0),
         max_pinned_warning=_as_int(l_raw.get("max_pinned_warning"), 5, minimum=1),
     )
+    collections, col_warnings = parse_collections_config(raw)
+    retrieval_cfg, ret_warnings, ret_errors = parse_retrieval_config(raw)
+    if not quiet:
+        for cw in col_warnings:
+            print(f"[rotless] WARN: {cw}", file=sys.stderr)
+        for rw in ret_warnings:
+            print(f"[rotless] WARN: {rw}", file=sys.stderr)
+        for re_msg in ret_errors:
+            print(f"[rotless] ERROR: {re_msg}", file=sys.stderr)
     return RotlessConfig(
         config_version=_as_int(raw.get("config_version"), CONFIG_VERSION, minimum=1),
         config_path=cfg_path,
@@ -243,4 +536,6 @@ def load_config(home_override: str | Path | None = None, *, quiet: bool = False)
         warmup=warmup,
         review=review,
         lint=lint_cfg,
+        collections=collections,
+        retrieval=retrieval_cfg,
     )

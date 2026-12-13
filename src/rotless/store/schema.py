@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 def get_document_columns(conn: sqlite3.Connection) -> set[str]:
@@ -92,11 +92,24 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         value TEXT NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS chunk_embeddings (
+        chunk_id INTEGER NOT NULL,
+        model TEXT NOT NULL,
+        text_hash TEXT NOT NULL,
+        dims INTEGER NOT NULL,
+        vector BLOB NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (chunk_id, model),
+        FOREIGN KEY(chunk_id) REFERENCES chunks(chunk_id) ON DELETE CASCADE
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_chunk_embeddings_model_hash ON chunk_embeddings(model, text_hash)",
 )
 
 
 def init_schema(conn: sqlite3.Connection) -> None:
-    """Create all v3 tables, indexes, FTS5 virtual table, and delete trigger within the active transaction."""
+    """Create all v4 tables, indexes, FTS5 virtual table, and delete trigger within the active transaction."""
     for stmt in _SCHEMA_STATEMENTS:
         conn.execute(stmt)
 

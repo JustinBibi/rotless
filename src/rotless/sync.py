@@ -3,25 +3,31 @@
 from __future__ import annotations
 
 import sqlite3
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
 from .config import RotlessConfig, ensure_private_dir
+from .embedder import RetrievalBackendError, embed_texts
 from .fs_atomic import file_lock, find_git_context, resolve_project_memories_dir, safe_iter_markdown, sha256_text
-from .sources import collect_memories, collect_protected_source_sessions, collect_sessions
+from .sources import collect_memories, collect_protected_source_sessions, collect_references, collect_sessions
 from .store import (
     SCHEMA_VERSION,
     connect_ro,
     connect_rw,
     delete_document,
+    get_chunks_needing_embedding,
     get_existing_doc_hashes,
     get_existing_doc_paths,
     get_sync_meta,
     is_project_trusted,
     list_registered_projects,
+    lookup_cached_embeddings,
+    pack_vector,
     remove_registered_project,
     set_sync_meta,
+    upsert_chunk_embeddings,
     upsert_document,
 )
 
@@ -30,16 +36,114 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _emit_sync_warn(warn: Callable[[str], None] | None, msg: str) -> None:
+    if warn is not None:
+        warn(msg)
+    else:
+        print(f"[rotless] WARN: {msg}", file=sys.stderr)
+
+
+def _restore_cached_chunk_vectors(
+    conn: sqlite3.Connection,
+    cfg: RotlessConfig,
+    cached_vectors: dict[str, tuple[int, bytes]],
+    now_iso: str,
+) -> int:
+    if not cached_vectors:
+        return 0
+    model = cfg.retrieval.embedding.model
+    missing = get_chunks_needing_embedding(conn, model, cfg.retrieval.scopes)
+    restored: list[tuple[int, str, int, bytes]] = []
+    for ch in missing:
+        hit = cached_vectors.get(ch["text_hash"])
+        if hit is not None:
+            dims, vec_blob = hit
+            restored.append((ch["chunk_id"], ch["text_hash"], dims, vec_blob))
+    if restored:
+        upsert_chunk_embeddings(conn, model, restored, now_iso)
+    return len(restored)
+
+
+def _sync_missing_embeddings(
+    cfg: RotlessConfig,
+    *,
+    warn: Callable[[str], None] | None,
+) -> dict[str, Any]:
+    emb_cfg = cfg.retrieval.embedding
+    conn = connect_ro(cfg.db_path, busy_timeout_ms=1000)
+    if conn is None:
+        return {"embedded": 0, "skipped_error": False}
+    try:
+        missing = get_chunks_needing_embedding(conn, emb_cfg.model, cfg.retrieval.scopes)
+    finally:
+        conn.close()
+    if not missing:
+        return {"embedded": 0, "skipped_error": False}
+
+    # Deduplicate by text_hash so identical chunk texts never call the embedding endpoint twice.
+    by_hash: dict[str, list[int]] = {}
+    hash_to_text: dict[str, str] = {}
+    for ch in missing:
+        th = ch["text_hash"]
+        by_hash.setdefault(th, []).append(ch["chunk_id"])
+        hash_to_text.setdefault(th, ch["raw_text"])
+
+    unique_hashes = list(hash_to_text.keys())
+    batch_size = max(1, emb_cfg.batch_size)
+    to_write: list[tuple[int, str, int, bytes]] = []
+    for idx in range(0, len(unique_hashes), batch_size):
+        batch_hashes = unique_hashes[idx : idx + batch_size]
+        batch_texts = [hash_to_text[h] for h in batch_hashes]
+        try:
+            vectors = embed_texts(emb_cfg, batch_texts)
+        except RetrievalBackendError as exc:
+            _emit_sync_warn(warn, f"embedding skipped (offline/unreachable): {exc}")
+            break
+        for th, vec in zip(batch_hashes, vectors, strict=True):
+            blob = pack_vector(vec)
+            dims = len(vec)
+            for cid in by_hash[th]:
+                to_write.append((cid, th, dims, blob))
+
+    if to_write:
+        now_iso = _now_iso()
+        rw_conn = connect_rw(cfg.db_path)
+        try:
+            rw_conn.execute("BEGIN IMMEDIATE")
+            upsert_chunk_embeddings(rw_conn, emb_cfg.model, to_write, now_iso)
+            rw_conn.commit()
+        except Exception:
+            rw_conn.rollback()
+            raise
+        finally:
+            rw_conn.close()
+
+    return {"embedded": len(to_write), "skipped_error": len(to_write) < len(missing)}
+
+
 def _run_sync_locked(
     cfg: RotlessConfig,
     *,
     scope: str = "all",
+    collection: str | None = None,
+    include_reference: bool = True,
+    no_embed: bool = False,
     dry_run: bool = False,
     force: bool = False,
     warn: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Execute sync while caller already holds cfg.sync_lock_path."""
-    scopes = ["memory", "session"] if scope == "all" else [scope]
+    clean_col = (collection or "").strip() or None
+    if clean_col is not None:
+        if scope in ("memory", "session"):
+            raise ValueError("--collection cannot be used with --scope memory or session.")
+        if clean_col not in cfg.collections:
+            raise ValueError(f"Unknown collection: {clean_col}")
+        scopes = ["reference"]
+    elif scope == "all":
+        scopes = ["memory", "session"]
+    else:
+        scopes = [scope]
 
     conn = connect_rw(cfg.db_path)
     try:
@@ -48,12 +152,25 @@ def _run_sync_locked(
         sig_changed = prev_chunk_sig is not None and prev_chunk_sig != cfg.chunk_config_sig
         prev_schema = get_sync_meta(conn, "indexed_schema_version")
         existing_map = {sc: get_existing_doc_hashes(conn, sc) for sc in scopes}
+        if clean_col is None and scope == "all" and include_reference:
+            existing_ref = get_existing_doc_hashes(conn, "reference")
+            if cfg.collections or existing_ref:
+                scopes.append("reference")
+                existing_map["reference"] = existing_ref
+        if clean_col is not None and "reference" in existing_map:
+            prefix = f"ref:{clean_col}:"
+            existing_map["reference"] = {
+                did: val for did, val in existing_map["reference"].items() if did.startswith(prefix)
+            }
     finally:
         conn.close()
 
     effective_force = force or sig_changed
     schema_upgraded = (
-        prev_schema is not None and prev_schema != str(SCHEMA_VERSION) and bool(existing_map.get("memory"))
+        prev_schema is not None
+        and prev_schema.isdigit()
+        and int(prev_schema) < 3
+        and bool(existing_map.get("memory"))
     )
     collected: dict[str, tuple[list[Any], set[str], int, list[str]]] = {}
     protected = collect_protected_source_sessions(cfg, trusted) if "session" in scopes else set()
@@ -68,6 +185,15 @@ def _run_sync_locked(
                 warn=warn,
             )
             collected[sc] = (docs, active_ids, skipped, missing_projs)
+        elif sc == "reference":
+            docs, active_ids, skipped = collect_references(
+                cfg,
+                existing_map[sc],
+                collection_name=clean_col,
+                force=effective_force,
+                warn=warn,
+            )
+            collected[sc] = (docs, active_ids, skipped, [])
         else:
             docs, active_ids, skipped = collect_sessions(
                 cfg,
@@ -90,8 +216,24 @@ def _run_sync_locked(
             }
         return summary
 
+    want_embed = (not dry_run) and (not no_embed) and cfg.retrieval.mode == "hybrid"
+    candidate_hashes: set[str] = set()
+    if want_embed:
+        elig_scopes = set(cfg.retrieval.scopes)
+        for sc, (docs, _, _, _) in collected.items():
+            if sc in elig_scopes:
+                for doc in docs:
+                    for ch in doc.chunks:
+                        candidate_hashes.add(ch.text_hash)
+
     conn = connect_rw(cfg.db_path)
     try:
+        # Snapshot matching (model, text_hash) vectors before upsert_document triggers ON DELETE CASCADE.
+        cached_vectors = (
+            lookup_cached_embeddings(conn, cfg.retrieval.embedding.model, candidate_hashes)
+            if candidate_hashes
+            else {}
+        )
         conn.execute("BEGIN IMMEDIATE")
         for sc, (docs, active_ids, skipped, missing_projs) in collected.items():
             for missing_root in missing_projs:
@@ -110,6 +252,7 @@ def _run_sync_locked(
             }
             summary["total_upserted"] += len(docs)
             summary["total_removed"] += len(stale_ids)
+        restored_vecs = _restore_cached_chunk_vectors(conn, cfg, cached_vectors, _now_iso()) if want_embed else 0
         set_sync_meta(conn, "chunk_config_sig", cfg.chunk_config_sig)
         set_sync_meta(conn, "indexed_schema_version", str(SCHEMA_VERSION))
         conn.commit()
@@ -118,6 +261,14 @@ def _run_sync_locked(
         raise
     finally:
         conn.close()
+
+    if want_embed:
+        emb_res = _sync_missing_embeddings(cfg, warn=warn)
+        summary["embedding"] = {
+            "reused": restored_vecs,
+            "embedded": emb_res["embedded"],
+            "skipped_error": emb_res["skipped_error"],
+        }
     return summary
 
 
@@ -125,17 +276,38 @@ def run_sync(
     cfg: RotlessConfig,
     *,
     scope: str = "all",
+    collection: str | None = None,
+    include_reference: bool = True,
+    no_embed: bool = False,
     dry_run: bool = False,
     force: bool = False,
     warn: Callable[[str], None] | None = None,
     lock_held: bool = False,
 ) -> dict[str, Any]:
-    """Incrementally synchronize memory vaults and/or cross-agent sessions."""
+    """Incrementally synchronize memory vaults, sessions, and/or external reference collections."""
     ensure_private_dir(cfg.data_dir)
     if lock_held:
-        return _run_sync_locked(cfg, scope=scope, dry_run=dry_run, force=force, warn=warn)
+        return _run_sync_locked(
+            cfg,
+            scope=scope,
+            collection=collection,
+            include_reference=include_reference,
+            no_embed=no_embed,
+            dry_run=dry_run,
+            force=force,
+            warn=warn,
+        )
     with file_lock(cfg.sync_lock_path):
-        return _run_sync_locked(cfg, scope=scope, dry_run=dry_run, force=force, warn=warn)
+        return _run_sync_locked(
+            cfg,
+            scope=scope,
+            collection=collection,
+            include_reference=include_reference,
+            no_embed=no_embed,
+            dry_run=dry_run,
+            force=force,
+            warn=warn,
+        )
 
 
 def _norm_path(path_str: str) -> str:
@@ -176,22 +348,24 @@ def maybe_auto_sync(
     cwd: Path | None = None,
     warn: Callable[[str], None] | None = None,
 ) -> bool:
-    """Trigger incremental sync when DB is absent or memory files changed on disk."""
+    """Trigger incremental sync when DB is absent or memory files changed on disk (never scans reference)."""
+    if scope == "reference":
+        return False
     if not cfg.db_path.is_file():
         if scope == "memory" and not cfg.memories_dir.is_dir():
             git_ctx = find_git_context(cwd)
             if git_ctx is None:
                 return False
-        run_sync(cfg, scope=scope, warn=warn)
+        run_sync(cfg, scope=scope, include_reference=False, no_embed=True, warn=warn)
         return True
 
     if scope in ("session", "all"):
-        run_sync(cfg, scope=scope, warn=warn)
+        run_sync(cfg, scope=scope, include_reference=False, no_embed=True, warn=warn)
         return True
 
     conn = connect_ro(cfg.db_path, busy_timeout_ms=200)
     if conn is None:
-        run_sync(cfg, scope=scope, warn=warn)
+        run_sync(cfg, scope=scope, include_reference=False, no_embed=True, warn=warn)
         return True
     try:
         existing_paths = get_existing_doc_paths(conn, "memory")
@@ -214,14 +388,14 @@ def maybe_auto_sync(
         )
     )
     if needs_schema_reindex:
-        run_sync(cfg, scope="memory", warn=warn)
+        run_sync(cfg, scope="memory", include_reference=False, no_embed=True, warn=warn)
         return True
 
     global_existing = {
         _norm_path(p): mt for k, (p, mt) in existing_paths.items() if k.startswith("mem:global:")
     }
     if _dir_needs_sync(cfg.memories_dir, global_existing, max_files=2000, max_bytes=262144):
-        run_sync(cfg, scope="memory", warn=warn)
+        run_sync(cfg, scope="memory", include_reference=False, no_embed=True, warn=warn)
         return True
 
     for proj in trusted:
@@ -229,7 +403,7 @@ def maybe_auto_sync(
         if not root:
             continue
         if not Path(root).exists():
-            run_sync(cfg, scope="memory", warn=warn)
+            run_sync(cfg, scope="memory", include_reference=False, no_embed=True, warn=warn)
             return True
         proj_prefix = f"mem:proj:{sha256_text(root)[:8]}:"
         proj_existing = {
@@ -237,7 +411,7 @@ def maybe_auto_sync(
         }
         mem_dir = resolve_project_memories_dir(Path(root))
         if _dir_needs_sync(mem_dir, proj_existing, max_files=200, max_bytes=65536):
-            run_sync(cfg, scope="memory", warn=warn)
+            run_sync(cfg, scope="memory", include_reference=False, no_embed=True, warn=warn)
             return True
 
     if current_trusted and git_ctx is not None:
@@ -247,6 +421,6 @@ def maybe_auto_sync(
             _norm_path(p): mt for k, (p, mt) in existing_paths.items() if k.startswith(cur_prefix)
         }
         if _dir_needs_sync(mem_dir, cur_existing, max_files=200, max_bytes=65536):
-            run_sync(cfg, scope="memory", warn=warn)
+            run_sync(cfg, scope="memory", include_reference=False, no_embed=True, warn=warn)
             return True
     return False

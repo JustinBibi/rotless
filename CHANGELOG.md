@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.0 (2026-12-13)
+
+- **Read-Only External Knowledge Collections (`[collections]` / `--scope reference`)**: Added global-only `[collections.<name>]` configuration in `config.toml`, symlink-confined recursive Markdown scanner (`glob`/`ignore`, `max_files`, `max_bytes`, graceful frontmatter + H1/stem fallback), targeted `rotless sync --scope reference [--collection <name>]`, `--scope all` recall gated by `include_in_all = false` default, read-only `show`/`ls`, MCP `rotless_search`/`rotless_show` integration, Nonce-Fenced output, `warmup`/`maybe_auto_sync` exclusion, and `rotless doctor` `collections` diagnostics.
+- **Optional Hybrid Semantic Retrieval (Opt-in, Zero Third-Party Deps)**: Upgraded SQLite `SCHEMA_VERSION` to `4` (`chunk_embeddings` with `ON DELETE CASCADE`, L2-normalized IEEE 754 `float32` BLOBs, `text_hash` vector cache reuse across re-syncs, and `connect_ro` backward compatibility on v1–v3 DBs). Added pure-stdlib `embedder.py` (`/v1/embeddings` and optional `/v1/rerank` via `urllib.request`, `api_key_env`-only auth rejecting raw `api_key`, non-loopback `redact_secrets` sanitization) and `retrieval.py` (RRF fusion + `0.4x` anti-rot demotion + optional rerank + silent offline FTS5 fallback), plus `--no-embed`, `--no-hybrid`, MCP `no_hybrid`, and `rotless doctor` `retrieval` diagnostics.
+- **Session GC Whitelist Interop (`rotless ls --protected-sessions`)**: Added disk-direct session reference scanner (`collect_protected_sessions_detail`) supporting active-only vs `--include-archived`, deterministic `<agent>:<id>` parsing, line-oriented stdout for shell pipes, and `--json` output.
+
 ## 0.4.0 (2026-12-09)
 
 - **Zero-Dependency Stdio MCP Server (`rotless mcp`)**: Added `src/rotless/mcp_server.py` speaking newline-delimited JSON-RPC 2.0 over stdio (`stderr`-only diagnostics, zero third-party deps) with strict argument/protocol validation, MCP tool annotations, 5 read-only tools (`rotless_warmup`, `rotless_search`, `rotless_show`, `rotless_handoff_list`, `rotless_handoff_show`), 3 guarded write tools (`rotless_add`, `rotless_verify`, `rotless_supersede`), `--read-only` gating, fail-closed untrusted-repo enforcement, full metadata & body nonce-fencing, and `--print-config` (with `--home`/`--cwd`/`--read-only` pass-through).

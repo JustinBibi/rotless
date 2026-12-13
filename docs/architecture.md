@@ -12,18 +12,24 @@
 
 ```text
 Layer 4 (Entrypoints):  cli.py (lazy subcommand imports), mcp_server.py, integrations/*
-Layer 3 (Use-Cases):    warmup.py, sync.py, review.py, lint.py, handoff.py, vault.py, doctor.py, migrate.py
-Layer 2 (Adapters):     store/ (conn, schema, search, state), sessions/*, sources.py, trace_audit.py
+Layer 3 (Use-Cases):    retrieval.py, warmup.py, sync.py, review.py, lint.py, handoff.py, vault.py, doctor.py, migrate.py
+Layer 2 (Adapters):     store/ (conn, schema, search, state, embeddings), embedder.py, sessions/*, sources.py, trace_audit.py
 Layer 1 (Pure Core):    models.py, config.py, fs_atomic.py, text_utils.py, anchors.py
 ```
 
 ## Concurrency & Warmup Freshness
 
 - **`connect_ro(busy_timeout_ms=50)`**: Used by `warmup` and read commands via `file:...?mode=ro` URI + `PRAGMA query_only = ON`. Never switches WAL mode or executes DDL.
-- **`connect_rw(busy_timeout_ms=5000)`**: Used by `vault`, `sync`, `trust`, `review`, and `doctor --fix --apply`. Pre-creates DB files with `0600` and applies migrations atomically via `PRAGMA user_version` (`SCHEMA_VERSION = 3`).
-- **Schema v3 `aliases` & Zero-Rebuild FTS5**: `documents.aliases` stores JSON alias arrays (`connect_ro` falls back to `[]` on unmigrated v1/v2 DBs), and `upsert_document` indexes `tags + aliases` into `chunks_fts.tags` (`1.5x` BM25 weight) without rebuilding the 3-column FTS5 virtual table. Multi-dimensional `search` filters (`--type`, `--status`, `--origin`, `--since`) are pushed directly into SQLite `WHERE` predicates before `LIMIT`.
+- **`connect_rw(busy_timeout_ms=5000)`**: Used by `vault`, `sync`, `trust`, `review`, and `doctor --fix --apply`. Pre-creates DB files with `0600` and applies migrations atomically via `PRAGMA user_version` (`SCHEMA_VERSION = 4`).
+- **Schema v4 `chunk_embeddings` & v3 `aliases`**: `documents.aliases` stores JSON alias arrays (`connect_ro` falls back to `[]` on unmigrated v1/v2 DBs), and `upsert_document` indexes `tags + aliases` into `chunks_fts.tags` (`1.5x` BM25 weight) without rebuilding the 3-column FTS5 virtual table. Schema v4 adds the disposable `chunk_embeddings` table (`ON DELETE CASCADE` from `chunks`) storing L2-normalized little-endian `float32` BLOBs keyed by `(chunk_id, model)` and indexed by `(model, text_hash)` for zero-cost re-sync cache reuse (`connect_ro` cleanly falls back to FTS5 if absent on v1–v3 DBs). Multi-dimensional `search` filters (`--type`, `--status`, `--origin`, `--since`, `--collection`) are pushed directly into SQLite `WHERE` predicates before `LIMIT` and vector scanning.
 - **Direct Disk Read for Trusted Overlays**: `warmup` reads `<repo>/.rotless/memories/*.md` directly from disk (bounded to `200` files / `64KB` each) so `git pull`, `git checkout`, and `git worktree` switches take effect immediately without requiring a manual `rotless sync`.
 - **FTS5 Consistency**: `chunks_fts.rowid` mirrors `chunks.chunk_id`, an `AFTER DELETE ON chunks` SQLite trigger prevents orphaned FTS5 entries, and `rotless doctor [--fix --apply]` audits and repairs any FTS5 desync, loose permissions, or orphaned `registered_projects` rows.
+
+## Read-Only External Collections & Optional Hybrid Retrieval
+
+- **External Knowledge Collections (`[collections.<name>]` / `--scope reference`)**: Configured exclusively in user-global `config.toml` (never loaded from repositories). `sources.collect_references` traverses directories iteratively with strict symlink confinement (`check_confined_path`), `glob`/`ignore` filtering, and frontmatter fallback (`title`, `tags`, `aliases`, `url`, `summary`, `updated_at`/`date`). External files are strictly read-only (`edit`, `rm`, `archive`, `verify`, `promote`, `supersede`, and `lint --fix` reject or skip `scope='reference'`), excluded from `warmup` and `maybe_auto_sync`, omitted from `--scope all` unless `include_in_all = true`, and wrapped in `fence_untrusted` on recall.
+- **Opt-in Hybrid Semantic Retrieval (`[retrieval]` / `embedder.py` / `retrieval.py`)**: Pure offline FTS5 remains the zero-key default (`mode = "fts"`). When `mode = "hybrid"` is enabled, `embedder.py` uses pure stdlib `urllib.request` (16 MiB response cap, loopback proxy bypass, `api_key_env`-only auth with raw `api_key` rejected, and `redact_secrets` enforced before any non-loopback HTTP call). `retrieval.py` fuses FTS5 BM25 and vector cosine similarity via Reciprocal Rank Fusion (RRF), applies `0.4x` anti-rot demotion to `stale`/`superseded`/`deprecated`/`archived` hits, optionally invokes `/v1/rerank`, and silently degrades to FTS5 on any backend error or `--no-hybrid`.
+- **Session GC Whitelist Interop (`rotless ls --protected-sessions`)**: Reads global and trusted project memory cards directly from disk (`safe_iter_markdown`) without relying on SQLite index freshness, emitting deduplicated `source_session` whitelists for external GC scripts.
 
 ## MCP & Migration Safety Boundaries
 
