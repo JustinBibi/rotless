@@ -1043,3 +1043,237 @@ top_n = 10
         assert "reference: 1" in st_txt
         assert "embedding:" in st_txt
         assert "model=mock-embed" in st_txt
+
+
+def test_embedder_retry_exhaustion_http_exception_retry_after_edges_and_redirect_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import http.client
+    import urllib.request
+
+    import rotless.embedder as emb_mod
+
+    # 1. Exhausted 429 retries: sleeps max_retries times, sends max_retries+1 requests, raises RetrievalBackendError.
+    with _ScriptedHttpServer(
+        [
+            (429, {"Retry-After": "1"}, {"error": "rl-1"}),
+            (429, {"Retry-After": "1"}, {"error": "rl-2"}),
+            (429, {"Retry-After": "1"}, {"error": "rl-3"}),
+        ]
+    ) as srv:
+        sleeps: list[float] = []
+        retries: list[tuple[int, int, float, str]] = []
+        emb_cfg = EmbeddingConfig(base_url=srv.base_url, model="mock")
+        with pytest.raises(RetrievalBackendError, match="HTTP 429"):
+            embed_texts(
+                emb_cfg,
+                ["hello"],
+                max_retries=2,
+                on_retry=lambda a, m, w, r: retries.append((a, m, w, r)),
+                sleep_fn=sleeps.append,
+            )
+        assert len(srv.requests) == 3
+        assert sleeps == [1.0, 1.0]
+        assert len(retries) == 2
+
+    # 2. Extreme HTTP-Date causing OverflowError in astimezone returns None instead of crashing.
+    assert emb_mod._parse_retry_after("Fri, 31 Dec 9999 23:59:59 -1200") is None
+
+    # 3. Negative numeric Retry-After is rejected (falls back to exponential backoff >= 1.0s, not 0.0s).
+    assert emb_mod._parse_retry_after("-5") is None
+    assert emb_mod._parse_retry_after("-0.1") is None
+    assert emb_mod._parse_retry_after("0") == 0.0
+    wait_neg = emb_mod._compute_retry_wait(429, 0, "-5")
+    assert 1.0 <= wait_neg <= 1.5
+
+    # 4. _NoRedirectHandler.redirect_request closes fp before raising RetrievalBackendError.
+    closed = {"called": False}
+
+    class _DummyFp:
+        def close(self) -> None:
+            closed["called"] = True
+
+    req = urllib.request.Request("http://127.0.0.1:9999/v1/embeddings", method="POST")  # noqa: S310
+    with pytest.raises(RetrievalBackendError, match="Refusing HTTP 302 redirect"):
+        emb_mod._NoRedirectHandler().redirect_request(req, _DummyFp(), 302, "Found", {}, "http://evil.example/")
+    assert closed["called"] is True
+
+    # 5. http.client.HTTPException (e.g. BadStatusLine / IncompleteRead) is wrapped as RetrievalBackendError.
+    class _BrokenOpener:
+        def open(self, *_args: Any, **_kwargs: Any) -> Any:
+            raise http.client.BadStatusLine("corrupt status line")
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_a, **_kw: _BrokenOpener())
+    emb_cfg2 = EmbeddingConfig(base_url="http://127.0.0.1:11434/v1", model="mock")
+    with pytest.raises(RetrievalBackendError, match="Request to"):
+        embed_texts(emb_cfg2, ["hello"])
+
+
+def test_sync_retry_callback_concurrent_lock_release_and_deleted_chunk_safety(
+    rotless_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rotless.fs_atomic import file_lock
+    from rotless.vault import delete_card
+
+    ok_emb = {"data": [{"index": 0, "embedding": [1.0, 0.0, 0.0, 0.0]}]}
+
+    # 1. Sync _on_retry warning fires when max_retries >= 1 recovers from 429.
+    with _ScriptedHttpServer(
+        [
+            (429, {"Retry-After": "1.5"}, {"error": "rate_limited"}),
+            (200, {}, ok_emb),
+        ]
+    ) as srv:
+        _write_config(
+            rotless_home / "config.toml",
+            f"""
+config_version = 1
+
+[retrieval]
+mode = "hybrid"
+scopes = ["memory"]
+
+[retrieval.embedding]
+base_url = "{srv.base_url}"
+model = "mock-embed"
+batch_size = 4
+max_retries = 2
+""",
+        )
+        cfg = load_config(rotless_home)
+        add_card(cfg, "Retry callback coverage card.", tags="global", title="Retry CB", force=True)
+        warns: list[str] = []
+        sleeps: list[float] = []
+        res = run_sync(cfg, scope="memory", warn=warns.append, sleep_fn=sleeps.append)
+        assert res["embedding"]["embedded"] == 1
+        assert sleeps == [1.5]
+        assert any("embedding batch 1/1 got HTTP 429; retrying in 1.5s (1/2)" in w for w in warns)
+
+        # 2. During embedding HTTP I/O, cfg.sync_lock_path is released AND concurrent card deletion
+        # does NOT cause sqlite3.IntegrityError in _commit_embedding_batch.
+        c_keep = add_card(cfg, "Surviving concurrent card alpha.", tags="global", title="Keep Card", force=True)
+        c_drop = add_card(cfg, "Deleted mid-embed card beta.", tags="global", title="Drop Card", force=True)
+
+        def _embed_while_deleting(_emb_cfg: Any, texts: list[str], **_kwargs: Any) -> list[list[float]]:
+            # Acquiring sync_lock_path with a short timeout MUST succeed immediately (not held during HTTP I/O).
+            with file_lock(cfg.sync_lock_path, timeout_sec=0.2):
+                pass
+            # Concurrently delete one of the cards in this batch before _commit_embedding_batch runs.
+            delete_card(cfg, c_drop["card_id"])
+            return [[0.0, 1.0, 0.0, 0.0] for _ in texts]
+
+        monkeypatch.setattr(sync_mod, "embed_texts", _embed_while_deleting)
+        res2 = run_sync(cfg, scope="memory")
+        assert res2["embedding"]["skipped_error"] is False
+
+        ro = connect_ro(cfg.db_path)
+        assert ro is not None
+        try:
+            # Surviving card has its embedding; deleted card was cleanly skipped without FK error.
+            kept_emb = ro.execute(
+                "SELECT COUNT(*) FROM chunk_embeddings e JOIN chunks c ON c.chunk_id = e.chunk_id "
+                "JOIN documents d ON d.doc_id = c.doc_id WHERE d.card_id = ?",
+                (c_keep["card_id"],),
+            ).fetchone()[0]
+            dropped_emb = ro.execute(
+                "SELECT COUNT(*) FROM chunk_embeddings e JOIN chunks c ON c.chunk_id = e.chunk_id "
+                "JOIN documents d ON d.doc_id = c.doc_id WHERE d.card_id = ?",
+                (c_drop["card_id"],),
+            ).fetchone()[0]
+            assert kept_emb == 1
+            assert dropped_emb == 0
+        finally:
+            ro.close()
+
+
+def test_rerank_empty_results_fallback_and_hybrid_pool_limit_sizing(
+    rotless_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import rotless.retrieval as ret_mod
+
+    # 1. Empty rerank {"results": []} falls back cleanly instead of claiming +rerank success.
+    with _ScriptedHttpServer(
+        [
+            # FTS + rerank returning results: []
+            (200, {}, {"results": []}),
+        ]
+    ) as srv:
+        _write_config(
+            rotless_home / "config.toml",
+            f"""
+config_version = 1
+
+[retrieval]
+mode = "fts"
+
+[retrieval.rerank]
+enabled = true
+base_url = "{srv.base_url}/rerank"
+model = "mock-rk"
+top_n = 25
+""",
+        )
+        cfg = load_config(rotless_home)
+        add_card(cfg, "empty_rk_tok card alpha.", tags="global", title="Empty RK A", force=True)
+        add_card(cfg, "empty_rk_tok card beta.", tags="global", title="Empty RK B", force=True)
+
+        ro = connect_ro(cfg.db_path)
+        assert ro is not None
+        try:
+            res = search_hybrid(ro, cfg, "empty_rk_tok", scope="memory", limit=2)
+        finally:
+            ro.close()
+        assert res["retrieval_mode"] == "fts"
+        assert res["fallback_reason"] == "rerank fallback: endpoint returned 0 scored items"
+        assert len(res["hits"]) == 2
+
+    # 2. Hybrid search scales cand_limit from pool_limit = max(limit, rerank.top_n) * 4 before Stage 1/2.
+    _write_config(
+        rotless_home / "config.toml",
+        """
+config_version = 1
+
+[retrieval]
+mode = "hybrid"
+
+[retrieval.embedding]
+base_url = "http://127.0.0.1:11434/v1"
+model = "mock-embed"
+
+[retrieval.rerank]
+enabled = true
+base_url = "http://127.0.0.1:11434/v1/rerank"
+model = "mock-rk"
+top_n = 25
+""",
+    )
+    cfg_hyb = load_config(rotless_home)
+    seen_fts_limits: list[int] = []
+    seen_vec_limits: list[int] = []
+    orig_search_fts = ret_mod.search_fts
+    orig_search_vec = ret_mod.search_vector_candidates
+
+    def _spy_fts(*args: Any, **kwargs: Any):
+        seen_fts_limits.append(int(kwargs.get("limit", 0)))
+        return orig_search_fts(*args, **kwargs)
+
+    def _spy_vec(*args: Any, **kwargs: Any):
+        seen_vec_limits.append(int(kwargs.get("top_k", 0)))
+        return orig_search_vec(*args, **kwargs)
+
+    monkeypatch.setattr(ret_mod, "search_fts", _spy_fts)
+    monkeypatch.setattr(ret_mod, "search_vector_candidates", _spy_vec)
+    monkeypatch.setattr(ret_mod, "embed_texts", lambda *_a, **_kw: [[1.0, 0.0, 0.0, 0.0]])
+    monkeypatch.setattr(ret_mod, "rerank_documents", lambda *_a, **_kw: [])
+
+    ro2 = connect_ro(cfg_hyb.db_path)
+    assert ro2 is not None
+    try:
+        search_hybrid(ro2, cfg_hyb, "empty_rk_tok", scope="memory", limit=2)
+    finally:
+        ro2.close()
+    # pool_limit = max(2, 25) = 25 -> Stage 1/2 cand_limit = max(25 * 4, 40) = 100.
+    assert seen_fts_limits[0] == 100
+    assert seen_vec_limits == [100]

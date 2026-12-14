@@ -84,6 +84,10 @@ class ReviewCandidate:
     signal_summary: str
     count: int = 1
     session_count: int = 1
+    cue: str = ""
+    lesson: str = ""
+    evidence: str = ""
+    resolution_turn: int | None = None
 
 
 @dataclass(frozen=True)

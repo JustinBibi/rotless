@@ -183,15 +183,19 @@ def test_doctor_rebuilds_corrupt_sqlite_and_preserves_trusted_projects(
 
     repo = tmp_path / "trusted-repo"
     (repo / ".git").mkdir(parents=True)
-    add_card(cfg, "Trusted repo memory card.", tags="repo", local=True, cwd=repo)
+    local_card = add_card(cfg, "Trusted repo memory card.", tags="repo", local=True, cwd=repo)
+    from rotless.store import get_efficacy_map, record_card_verdict, record_warmup_injections
+
     conn = connect_rw(cfg.db_path)
     try:
         set_review_decision(conn, "cand-hash-preserve", kind="memory", action="dismissed")
+        record_card_verdict(conn, local_card["card_id"], "helped", "2026-12-10T10:00:00Z")
         conn.commit()
     finally:
         conn.close()
+    assert record_warmup_injections(cfg.db_path, [local_card["card_id"]], "2026-12-10T11:00:00Z") is True
 
-    # Simulate partial corruption (quick_check failure) while registered_projects and review_state remain readable.
+    # Simulate partial corruption (quick_check failure) while registered_projects, review_state, and card_efficacy remain readable.
     orig_integrity = doctor_mod._check_sqlite_integrity
     injected = False
 
@@ -220,12 +224,13 @@ def test_doctor_rebuilds_corrupt_sqlite_and_preserves_trusted_projects(
     assert backup_path2 != backup_path  # Unique suffix even when run within the same second.
     assert stat.S_IMODE(backup_path2.stat().st_mode) == 0o600
 
-    # Trusted project, review_state, and project memory doc must all be preserved.
+    # Trusted project, review_state, card_efficacy, and project memory doc must all be preserved.
     conn = connect_ro(cfg.db_path)
     assert conn is not None
     try:
         trusted_roots = [p["project_root"] for p in list_registered_projects(conn, trusted_only=True)]
         review_dec = get_review_decision(conn, "cand-hash-preserve")
+        eff_map = get_efficacy_map(conn)
         proj_docs = int(
             conn.execute("SELECT COUNT(*) FROM documents WHERE origin = 'project'").fetchone()[0]
         )
@@ -233,6 +238,8 @@ def test_doctor_rebuilds_corrupt_sqlite_and_preserves_trusted_projects(
         conn.close()
     assert str(repo.resolve()) in trusted_roots
     assert review_dec is not None and review_dec["action"] == "dismissed"
+    assert eff_map[local_card["card_id"]]["helped"] == 1
+    assert eff_map[local_card["card_id"]]["injections"] == 1
     assert proj_docs >= 1
 
 
@@ -524,3 +531,176 @@ model = "mock-rk"
     ret_hyb = next(c for c in rep_hyb["checks"] if c["id"] == "retrieval")
     assert ret_hyb["status"] == "warn"
     assert "Invalid [retrieval.rerank].base_url" in ret_hyb["summary"]
+
+
+def test_doctor_custom_memories_dir_permissions_and_symlink(
+    rotless_home: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rotless.config import load_config
+
+    agent_home = tmp_path / "agent_home"
+    agent_home.mkdir(mode=0o700)
+    monkeypatch.setenv("HOME", str(agent_home))
+    cfg_path = rotless_home / "config.toml"
+
+    # 1. Custom memories_dir with 0755 passes cleanly.
+    custom_dir = tmp_path / "syncthing-memories"
+    custom_dir.mkdir(mode=0o755)
+    os.chmod(custom_dir, 0o755)  # noqa: S103
+    cfg_path.write_text(
+        f'config_version = 1\n\n[storage]\nmemories_dir = "{custom_dir}"\n',
+        encoding="utf-8",
+    )
+    os.chmod(cfg_path, 0o600)
+    cfg_custom = load_config(rotless_home, quiet=True)
+    add_card(cfg_custom, "Synced vault card.", tags="global")
+    rep_ok = run_doctor(cfg_custom, home=agent_home)
+    perm_ok = next(c for c in rep_ok["checks"] if c["id"] == "permissions")
+    assert perm_ok["status"] == "pass"
+
+    # 2. Custom memories_dir with g+w / o+w (0775) warns and --fix --apply strips 0o022 -> 0755.
+    os.chmod(custom_dir, 0o775)  # noqa: S103
+    rep_loose = run_doctor(cfg_custom, home=agent_home)
+    perm_loose = next(c for c in rep_loose["checks"] if c["id"] == "permissions")
+    assert perm_loose["status"] == "warn"
+    assert perm_loose["details"]["loose"][0]["name"] == "memories_dir"
+    assert perm_loose["details"]["loose"][0]["expected"] == "0o755"
+
+    fixed = fix_doctor_issues(cfg_custom, apply=True, home=agent_home)
+    assert fixed["applied"] is True
+    assert stat.S_IMODE(custom_dir.stat().st_mode) == 0o755
+    perm_after = next(c for c in fixed["report"]["checks"] if c["id"] == "permissions")
+    assert perm_after["status"] == "pass"
+
+    # 3. Symlinked custom memories_dir fails permissions check.
+    sym_dir = tmp_path / "sym-memories"
+    sym_dir.symlink_to(custom_dir)
+    cfg_path.write_text(
+        f'config_version = 1\n\n[storage]\nmemories_dir = "{sym_dir}"\n',
+        encoding="utf-8",
+    )
+    os.chmod(cfg_path, 0o600)
+    rep_sym = run_doctor(load_config(rotless_home, quiet=True), home=agent_home)
+    perm_sym = next(c for c in rep_sym["checks"] if c["id"] == "permissions")
+    assert perm_sym["status"] == "fail"
+    assert any(s["name"] == "memories_dir" for s in perm_sym["details"]["symlinks"])
+
+    # 4. Relative memories_dir emits config warning.
+    cfg_path.write_text('config_version = 1\n\n[storage]\nmemories_dir = "rel/path"\n', encoding="utf-8")
+    os.chmod(cfg_path, 0o600)
+    rep_rel = run_doctor(load_config(rotless_home, quiet=True), home=agent_home)
+    cfg_rel_chk = next(c for c in rep_rel["checks"] if c["id"] == "config")
+    assert cfg_rel_chk["status"] == "warn"
+    assert "absolute path" in cfg_rel_chk["summary"]
+
+    # 5. Non-directory regular file configured as memories_dir fails permissions check.
+    not_a_dir = tmp_path / "regular-file-vault"
+    not_a_dir.write_text("oops", encoding="utf-8")
+    os.chmod(not_a_dir, 0o644)
+    cfg_path.write_text(f'config_version = 1\n\n[storage]\nmemories_dir = "{not_a_dir}"\n', encoding="utf-8")
+    os.chmod(cfg_path, 0o600)
+    rep_file = run_doctor(load_config(rotless_home, quiet=True), home=agent_home)
+    perm_file = next(c for c in rep_file["checks"] if c["id"] == "permissions")
+    assert perm_file["status"] == "fail"
+    assert rep_file["is_healthy"] is False
+    assert any(n["name"] == "memories_dir" for n in perm_file["details"]["not_dirs"])
+
+    # 6. Special mode bits (e.g. setgid 0o2755) on custom memories_dir warn and fix strips to 0o755.
+    special_dir = tmp_path / "special-bit-memories"
+    special_dir.mkdir(mode=0o755)
+    os.chmod(special_dir, 0o2755)  # noqa: S103
+    if stat.S_IMODE(special_dir.stat().st_mode) & 0o7000:
+        cfg_path.write_text(f'config_version = 1\n\n[storage]\nmemories_dir = "{special_dir}"\n', encoding="utf-8")
+        os.chmod(cfg_path, 0o600)
+        cfg_sp = load_config(rotless_home, quiet=True)
+        rep_sp = run_doctor(cfg_sp, home=agent_home)
+        perm_sp = next(c for c in rep_sp["checks"] if c["id"] == "permissions")
+        assert perm_sp["status"] == "warn"
+        assert perm_sp["details"]["loose"][0]["expected"] == "0o755"
+        fix_doctor_issues(cfg_sp, apply=True, home=agent_home)
+        assert stat.S_IMODE(special_dir.stat().st_mode) == 0o755
+
+
+def test_doctor_sidecar_symlinks_block_rebuild_and_partial_restore_isolation(
+    cfg: RotlessConfig,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rotless.store import get_efficacy_map
+
+    agent_home = _make_healthy_home(cfg, tmp_path, monkeypatch)
+
+    # 1. Symlinked -wal sidecar sets symlink=True so doctor --fix refuses rebuild.
+    outside_wal = tmp_path / "outside_sidecar.wal"
+    outside_wal.write_bytes(b"preserve-me")
+    wal_path = Path(f"{cfg.db_path}-wal")
+    if wal_path.exists() or wal_path.is_symlink():
+        wal_path.unlink()
+    wal_path.symlink_to(outside_wal)
+    try:
+        rep = run_doctor(cfg, home=agent_home)
+        sq = next(c for c in rep["checks"] if c["id"] == "sqlite_integrity")
+        assert sq["status"] == "fail"
+        assert sq["details"]["symlink"] is True
+        applied = fix_doctor_issues(cfg, apply=True, home=agent_home)
+        assert not any(f["kind"] == "rebuild_corrupt_sqlite" for f in applied["fixes"])
+        assert wal_path.is_symlink()
+        assert outside_wal.read_bytes() == b"preserve-me"
+    finally:
+        wal_path.unlink()
+
+    # 2. Malformed row in card_efficacy does NOT abort restoring valid rows across tables.
+    fresh_db = tmp_path / "restore_isolation.sqlite"
+    doctor_mod._restore_preserved_state(
+        fresh_db,
+        projects=[
+            {
+                "project_root": str(tmp_path / "good-repo"),
+                "repo_key": "rk1",
+                "repo_name": "good-repo",
+                "trusted_at": "2026-12-01T00:00:00Z",
+                "last_seen_at": "2026-12-01T00:00:00Z",
+            },
+            {"missing_required_keys": True},
+        ],
+        reviews=[
+            {
+                "candidate_hash": "h-good",
+                "kind": "memory",
+                "action": "dismissed",
+                "decided_at": "2026-12-01T00:00:00Z",
+            },
+            {"candidate_hash": "h-bad"},
+        ],
+        efficacy=[
+            {"card_id": "bad-int-row", "injections": "not-an-integer"},
+            {"card_id": "good-eff-row", "injections": 7, "helped": 2, "hurt": 1},
+        ],
+    )
+    ro = connect_ro(fresh_db)
+    assert ro is not None
+    try:
+        assert len(list_registered_projects(ro, trusted_only=True)) == 1
+        assert get_review_decision(ro, "h-good") is not None
+        eff = get_efficacy_map(ro)
+        assert eff["good-eff-row"]["injections"] == 7
+        assert eff["good-eff-row"]["helped"] == 2
+        assert "bad-int-row" not in eff
+    finally:
+        ro.close()
+
+    # 3. _prepare_corrupt_db_rebuild warns when projects is empty even if card_efficacy had rows.
+    warn_db = tmp_path / "warn_no_projects.sqlite"
+    rw = connect_rw(warn_db)
+    try:
+        rw.execute("INSERT INTO card_efficacy(card_id, injections) VALUES ('c1', 3)")
+        rw.commit()
+    finally:
+        rw.close()
+    warns: list[str] = []
+    doctor_mod._prepare_corrupt_db_rebuild(warn_db, warns)
+    assert len(warns) == 1
+    assert "recovered 0 registered_projects" in warns[0]
+    assert "rotless trust" in warns[0]

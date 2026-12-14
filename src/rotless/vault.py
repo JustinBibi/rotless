@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import difflib
 import uuid
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from .anchors import normalize_anchors, normalize_priority, validate_anchors, validate_priority
-from .config import RotlessConfig, ensure_private_dir
+from .config import RotlessConfig, ensure_memories_dir, ensure_private_dir
 from .fs_atomic import (
     CASConflictError,
     atomic_write_text,
@@ -24,10 +25,14 @@ from .fs_atomic import (
 from .sources import load_memory_file
 from .store import (
     DEMOTED_STATUSES,
+    VALID_VERDICTS,
     connect_ro,
     connect_rw,
     delete_document,
     find_similar_memories,
+    get_efficacy_map,
+    is_project_trusted,
+    record_card_verdict,
     resolve_document,
     set_review_decision,
     trust_project,
@@ -175,18 +180,33 @@ def _sanitize_frontmatter(
     return cleaned
 
 
+def _assert_row_project_trusted(conn: Any, row: Any) -> None:
+    """Fail-closed check ensuring project-origin cards belong to an explicitly trusted repo."""
+    if str(row["origin"]) == "project":
+        proj_root = str(row["project_root"] or "").strip()
+        if not proj_root or not is_project_trusted(conn, Path(proj_root)):
+            raise ValueError(
+                f"Refusing project-scoped operation on untrusted repository '{proj_root or '<unknown>'}'. "
+                "Inspect .rotless/memories and run 'rotless trust' from CLI first."
+            )
+
+
 def _resolve_memory_card(
     conn: Any,
     cfg: RotlessConfig,
     id_or_prefix: str,
     *,
     action: str,
+    require_trusted_project: bool = False,
+    not_found_label: str = "Card",
 ) -> tuple[Any, Path, Path]:
     row = resolve_document(conn, id_or_prefix)
     if row is None:
-        raise LookupError(f"Card not found: {id_or_prefix}")
+        raise LookupError(f"{not_found_label} not found: {id_or_prefix}")
     if str(row["scope"]) != "memory":
         raise ValueError(f"Refusing to {action} non-memory document: {row['doc_id']}")
+    if require_trusted_project:
+        _assert_row_project_trusted(conn, row)
     fpath = Path(str(row["path"]))
     allowed_root = _allowed_root_for_row(cfg, row)
     check_confined_path(fpath, allowed_root)
@@ -228,6 +248,7 @@ def add_card(
     force: bool = False,
     allow_redacted: bool = False,
     auto_project_tag: bool = True,
+    lock_held: bool = False,
 ) -> dict[str, Any]:
     """Create a new Markdown memory card atomically and upsert it into SQLite."""
     raw_content = (content or "").strip()
@@ -284,91 +305,93 @@ def add_card(
     uid = str(uuid.uuid4())
     now = _now_iso()
 
-    conn = connect_rw(cfg.db_path)
-    try:
-        if not force:
-            dup = find_similar_memories(conn, card_title, clean_content)
-            if dup["create_safety"] in ("exists", "probable"):
-                raise DuplicateCardError(dup)
+    lock_ctx = nullcontext() if lock_held else file_lock(cfg.sync_lock_path)
+    with lock_ctx:
+        conn = connect_rw(cfg.db_path)
+        try:
+            if not force:
+                dup = find_similar_memories(conn, card_title, clean_content)
+                if dup["create_safety"] in ("exists", "probable"):
+                    raise DuplicateCardError(dup)
 
-        if local and git_ctx is not None:
-            project_root, common_dir, repo_name = git_ctx
-            repo_key = sha256_text(str(common_dir.resolve()))[:8]
-            mem_dir = project_root / ".rotless" / "memories"
-            allowed_root = project_root
-            origin = "project"
-            proj_root_str = str(project_root.resolve())
-            trust_project(conn, project_root, repo_key, repo_name)
-        else:
-            ensure_private_dir(cfg.data_dir)
-            mem_dir = ensure_private_dir(cfg.memories_dir)
-            allowed_root = cfg.memories_dir
-            origin = "global"
-            proj_root_str = ""
-            repo_key = ""
+            if local and git_ctx is not None:
+                project_root, common_dir, repo_name = git_ctx
+                repo_key = sha256_text(str(common_dir.resolve()))[:8]
+                mem_dir = project_root / ".rotless" / "memories"
+                allowed_root = project_root
+                origin = "project"
+                proj_root_str = str(project_root.resolve())
+                trust_project(conn, project_root, repo_key, repo_name)
+            else:
+                ensure_private_dir(cfg.data_dir)
+                mem_dir = ensure_memories_dir(cfg)
+                allowed_root = cfg.memories_dir
+                origin = "global"
+                proj_root_str = ""
+                repo_key = ""
 
-        fname = f"{now[:10]}_{slugify(card_title)}_{uid[:8]}.md"
-        fpath = mem_dir / fname
-        meta: dict[str, Any] = {
-            "id": uid,
-            "title": card_title,
-            "type": clean_type,
-            "tags": clean_tags,
-            "status": "stable",
-            "created_at": now,
-            "updated_at": now,
-            "source_session": clean_session,
-            "source_ref": clean_ref,
-        }
-        if clean_aliases:
-            meta["aliases"] = clean_aliases
-        if clean_priority != "normal":
-            meta["priority"] = clean_priority
-        if anchor_list:
-            meta["anchors"] = anchor_list
-        if stale_after.strip():
-            meta["stale_after"] = stale_after.strip()
-        if verified:
-            meta["verified_at"] = now
+            fname = f"{now[:10]}_{slugify(card_title)}_{uid[:8]}.md"
+            fpath = mem_dir / fname
+            meta: dict[str, Any] = {
+                "id": uid,
+                "title": card_title,
+                "type": clean_type,
+                "tags": clean_tags,
+                "status": "stable",
+                "created_at": now,
+                "updated_at": now,
+                "source_session": clean_session,
+                "source_ref": clean_ref,
+            }
+            if clean_aliases:
+                meta["aliases"] = clean_aliases
+            if clean_priority != "normal":
+                meta["priority"] = clean_priority
+            if anchor_list:
+                meta["anchors"] = anchor_list
+            if stale_after.strip():
+                meta["stale_after"] = stale_after.strip()
+            if verified:
+                meta["verified_at"] = now
 
-        atomic_write_text(
-            fpath,
-            format_frontmatter(meta) + clean_content + "\n",
-            allowed_root=allowed_root,
-            mode=0o600 if not local else 0o644,
-        )
-        doc = load_memory_file(
-            fpath,
-            cfg,
-            origin=origin,
-            project_root=proj_root_str,
-            repo_key=repo_key,
-        )
-        doc_id = doc.doc_id if doc else f"mem:{origin}:{uid}"
-        if doc is not None:
-            upsert_document(conn, doc)
-        if from_candidate.strip():
-            set_review_decision(
-                conn,
-                from_candidate.strip(),
-                "distilled",
-                "approved",
-                target_doc_id=doc_id,
+            atomic_write_text(
+                fpath,
+                format_frontmatter(meta) + clean_content + "\n",
+                allowed_root=allowed_root,
+                mode=0o600 if not local else 0o644,
             )
-        conn.commit()
-        return {
-            "id": doc_id,
-            "card_id": uid,
-            "origin": origin,
-            "path": str(fpath),
-            "title": card_title,
-            "tags": clean_tags,
-            "aliases": clean_aliases,
-            "priority": clean_priority,
-            "anchors": anchor_list,
-        }
-    finally:
-        conn.close()
+            doc = load_memory_file(
+                fpath,
+                cfg,
+                origin=origin,
+                project_root=proj_root_str,
+                repo_key=repo_key,
+            )
+            doc_id = doc.doc_id if doc else f"mem:{origin}:{uid}"
+            if doc is not None:
+                upsert_document(conn, doc)
+            if from_candidate.strip():
+                set_review_decision(
+                    conn,
+                    from_candidate.strip(),
+                    "distilled",
+                    "approved",
+                    target_doc_id=doc_id,
+                )
+            conn.commit()
+            return {
+                "id": doc_id,
+                "card_id": uid,
+                "origin": origin,
+                "path": str(fpath),
+                "title": card_title,
+                "tags": clean_tags,
+                "aliases": clean_aliases,
+                "priority": clean_priority,
+                "anchors": anchor_list,
+            }
+        finally:
+            conn.close()
 
 
 def _allowed_root_for_row(cfg: RotlessConfig, row: Any) -> Path:
@@ -389,6 +412,7 @@ def supersede_card(
     apply: bool = False,
     verified: bool = True,
     cwd: Path | None = None,
+    require_trusted_project: bool = False,
 ) -> dict[str, Any]:
     """Supersede an existing card with either an existing card ID or inline new content."""
     if not by_id and not (new_content and new_content.strip()):
@@ -397,36 +421,50 @@ def supersede_card(
     with file_lock(cfg.sync_lock_path):
         conn = connect_rw(cfg.db_path)
         try:
-            old_row = resolve_document(conn, old_id)
-            if old_row is None:
-                raise LookupError(f"Card not found: {old_id}")
-            if str(old_row["scope"]) != "memory":
-                raise ValueError(f"Refusing to supersede non-memory doc: {old_row['doc_id']}")
+            old_row, old_path, old_allowed_root = _resolve_memory_card(
+                conn,
+                cfg,
+                old_id,
+                action="supersede",
+                require_trusted_project=require_trusted_project,
+            )
 
-            old_path = Path(str(old_row["path"]))
-            if old_path.is_symlink() or not old_path.is_file():
-                raise ValueError(f"Unsafe or missing card file: {old_path}")
+            raw_bytes = old_path.read_bytes()
+            expected_sha = sha256_bytes(raw_bytes)
+            old_text = raw_bytes.decode("utf-8")
+            meta, body = parse_frontmatter(old_text)
+            old_db_status = str(old_row["status"] or "stable").strip().lower()
+            old_disk_status = str(meta.get("status") or old_db_status or "stable").strip().lower()
+            if old_db_status in DEMOTED_STATUSES or old_disk_status in DEMOTED_STATUSES:
+                eff_old_status = old_disk_status if old_disk_status in DEMOTED_STATUSES else old_db_status
+                raise ValueError(f"Refusing to supersede {eff_old_status} card: {old_row['doc_id']}")
 
             new_card_info: dict[str, Any] | None = None
             target_card_id: str
             target_doc_id: str
 
             if by_id:
-                new_row = resolve_document(conn, by_id)
-                if new_row is None:
-                    raise LookupError(f"Replacement card not found: {by_id}")
+                new_row, new_path, _ = _resolve_memory_card(
+                    conn,
+                    cfg,
+                    by_id,
+                    action="supersede",
+                    require_trusted_project=require_trusted_project,
+                    not_found_label="Replacement card",
+                )
                 if str(new_row["doc_id"]) == str(old_row["doc_id"]):
                     raise ValueError("Cannot supersede a card with itself.")
+                new_db_status = str(new_row["status"] or "stable").strip().lower()
+                new_meta, _ = parse_frontmatter(new_path.read_text(encoding="utf-8"))
+                new_disk_status = str(new_meta.get("status") or new_db_status or "stable").strip().lower()
+                if new_db_status in DEMOTED_STATUSES or new_disk_status in DEMOTED_STATUSES:
+                    eff_new_status = new_disk_status if new_disk_status in DEMOTED_STATUSES else new_db_status
+                    raise ValueError(f"Refusing to supersede by {eff_new_status} card: {new_row['doc_id']}")
                 target_card_id = str(new_row["card_id"] or new_row["doc_id"])
                 target_doc_id = str(new_row["doc_id"])
             else:
                 target_card_id = "<new-card-id>"
                 target_doc_id = "<new-card-id>"
-
-            raw_bytes = old_path.read_bytes()
-            expected_sha = sha256_bytes(raw_bytes)
-            old_text = raw_bytes.decode("utf-8")
-            meta, body = parse_frontmatter(old_text)
 
             if apply and new_content and not by_id:
                 old_tags = meta.get("tags") or []
@@ -448,6 +486,7 @@ def supersede_card(
                     verified=verified,
                     force=True,
                     auto_project_tag=is_local,
+                    lock_held=True,
                 )
                 conn = connect_rw(cfg.db_path)
                 target_card_id = str(new_card_info["card_id"])
@@ -473,12 +512,11 @@ def supersede_card(
                     "diff": diff,
                 }
 
-            allowed_root = _allowed_root_for_row(cfg, old_row)
             atomic_write_text(
                 old_path,
                 new_text,
                 expected_sha256=expected_sha,
-                allowed_root=allowed_root,
+                allowed_root=old_allowed_root,
             )
             doc = load_memory_file(
                 old_path,
@@ -511,27 +549,49 @@ def supersede_card(
 
 def delete_card(cfg: RotlessConfig, id_or_prefix: str) -> dict[str, Any]:
     """Delete a memory card from disk (confined to allowed root) and SQLite."""
-    conn = connect_rw(cfg.db_path)
-    try:
-        row = resolve_document(conn, id_or_prefix)
-        if row is None:
-            raise LookupError(f"Card not found: {id_or_prefix}")
-        if str(row["scope"]) != "memory":
-            raise ValueError(f"Refusing to delete non-memory document: {row['doc_id']}")
-        fpath = Path(str(row["path"]))
-        if fpath.is_symlink():
-            raise OSError(f"Refusing to unlink symlink: {fpath}")
-        allowed_root = _allowed_root_for_row(cfg, row).resolve()
-        if fpath.exists():
-            real = fpath.resolve(strict=True)
-            if not real.is_relative_to(allowed_root):
-                raise OSError(f"Refusing to delete file outside vault: {fpath}")
-            fpath.unlink()
-        delete_document(conn, str(row["doc_id"]))
-        conn.commit()
-        return {"deleted": str(row["doc_id"]), "path": str(fpath)}
-    finally:
-        conn.close()
+    with file_lock(cfg.sync_lock_path):
+        conn = connect_rw(cfg.db_path)
+        try:
+            row = resolve_document(conn, id_or_prefix)
+            if row is None:
+                raise LookupError(f"Card not found: {id_or_prefix}")
+            if str(row["scope"]) != "memory":
+                raise ValueError(f"Refusing to delete non-memory document: {row['doc_id']}")
+            fpath = Path(str(row["path"]))
+            if fpath.is_symlink():
+                raise OSError(f"Refusing to unlink symlink: {fpath}")
+            raw_allowed_root = _allowed_root_for_row(cfg, row)
+            if raw_allowed_root.is_symlink():
+                raise OSError(f"Refusing symlink root: {raw_allowed_root}")
+            allowed_root = raw_allowed_root.resolve()
+            if fpath.exists():
+                real = fpath.resolve(strict=True)
+                if not real.is_relative_to(allowed_root):
+                    raise OSError(f"Refusing to delete file outside vault: {fpath}")
+                fpath.unlink()
+            delete_document(conn, str(row["doc_id"]))
+            conn.commit()
+            return {"deleted": str(row["doc_id"]), "path": str(fpath)}
+        finally:
+            conn.close()
+
+
+def _efficacy_summary(raw: dict[str, Any] | None) -> dict[str, Any]:
+    if raw is None:
+        return {
+            "injections": 0,
+            "helped": 0,
+            "no_effect": 0,
+            "hurt": 0,
+            "last_verdict": "",
+        }
+    return {
+        "injections": int(raw.get("injections") or 0),
+        "helped": int(raw.get("helped") or 0),
+        "no_effect": int(raw.get("no_effect") or 0),
+        "hurt": int(raw.get("hurt") or 0),
+        "last_verdict": str(raw.get("last_verdict") or ""),
+    }
 
 
 def verify_card(
@@ -541,10 +601,24 @@ def verify_card(
     stale_after: str = "",
     extend_days: int | None = None,
     clear_stale: bool = False,
+    verdict: str | None = None,
     now: datetime | None = None,
+    require_trusted_project: bool = False,
 ) -> dict[str, Any]:
-    """Refresh verified_at/updated_at via CAS while guarding expired stale_after."""
+    """Refresh verified_at/updated_at via CAS and/or record local-only efficacy verdict."""
+    clean_verdict: str | None = None
+    if verdict is not None:
+        clean_verdict = verdict.strip().lower()
+        if clean_verdict not in VALID_VERDICTS:
+            raise ValueError(f"Invalid verdict '{verdict}'; expected one of: helped, no_effect, hurt.")
+
     clean_stale = stale_after.strip()
+    has_stale_flag = any((clean_stale, extend_days is not None, clear_stale))
+    if clean_verdict in ("no_effect", "hurt") and has_stale_flag:
+        raise ValueError(
+            f"Cannot combine --verdict {clean_verdict} with --stale-after, --extend, or --clear-stale."
+        )
+
     opt_count = sum(bool(x) for x in (clean_stale, extend_days is not None, clear_stale))
     if opt_count > 1:
         raise ValueError("Specify at most one of --stale-after, --extend, or --clear-stale.")
@@ -559,7 +633,14 @@ def verify_card(
     with file_lock(cfg.sync_lock_path):
         conn = connect_rw(cfg.db_path)
         try:
-            row, fpath, allowed_root = _resolve_memory_card(conn, cfg, id_or_prefix, action="verify")
+            row, fpath, allowed_root = _resolve_memory_card(
+                conn,
+                cfg,
+                id_or_prefix,
+                action="verify",
+                require_trusted_project=require_trusted_project,
+            )
+            card_id = str(row["card_id"] or row["doc_id"])
 
             raw_bytes = fpath.read_bytes()
             expected_sha = sha256_bytes(raw_bytes)
@@ -567,6 +648,21 @@ def verify_card(
             status = str(meta.get("status") or row["status"] or "stable").strip().lower()
             if status in DEMOTED_STATUSES:
                 raise ValueError(f"Refusing to verify {status} card: {row['doc_id']}")
+
+            if clean_verdict in ("no_effect", "hurt"):
+                # Update SQLite efficacy telemetry only; leave Markdown completely untouched.
+                eff = record_card_verdict(conn, card_id, clean_verdict, now_iso)
+                conn.commit()
+                return {
+                    "doc_id": str(row["doc_id"]),
+                    "card_id": card_id,
+                    "path": str(fpath),
+                    "verified_at": str(row["verified_at"] or ""),
+                    "stale_after": str(row["stale_after"] or ""),
+                    "verdict": clean_verdict,
+                    "markdown_updated": False,
+                    "efficacy": _efficacy_summary(eff),
+                }
 
             cur_stale = str(meta.get("stale_after") or "").strip()
             if clean_stale:
@@ -591,13 +687,20 @@ def verify_card(
                 allowed_root=allowed_root,
             )
             _reload_and_upsert(conn, cfg, fpath, row)
+            if clean_verdict == "helped":
+                eff_row: dict[str, Any] | None = record_card_verdict(conn, card_id, "helped", now_iso)
+            else:
+                eff_row = get_efficacy_map(conn).get(card_id)
             conn.commit()
             return {
                 "doc_id": str(row["doc_id"]),
-                "card_id": str(row["card_id"]),
+                "card_id": card_id,
                 "path": str(fpath),
                 "verified_at": now_iso,
                 "stale_after": str(meta.get("stale_after") or ""),
+                "verdict": clean_verdict,
+                "markdown_updated": True,
+                "efficacy": _efficacy_summary(eff_row),
             }
         finally:
             conn.close()

@@ -17,7 +17,14 @@ from .anchors import anchor_matches_subpath, check_anchor_path_exists, normalize
 from .config import RotlessConfig
 from .fs_atomic import find_git_context, resolve_project_memories_dir, safe_iter_markdown, sha256_text
 from .sources import load_memory_file
-from .store import DEMOTED_STATUSES, connect_ro, get_document_columns, is_project_trusted
+from .store import (
+    DEMOTED_STATUSES,
+    connect_ro,
+    get_document_columns,
+    get_efficacy_map,
+    is_project_trusted,
+    record_warmup_injections,
+)
 from .text_utils import (
     fence_untrusted,
     is_stale,
@@ -197,6 +204,7 @@ def _score_card(
     rel_cwd: str,
     changed_paths: set[str],
     now: datetime,
+    efficacy: dict[str, Any] | None = None,
 ) -> tuple[float, list[str], bool]:
     """Compute deterministic context-awareness score and fast anchor drift flag."""
     reasons: list[str] = []
@@ -234,6 +242,13 @@ def _score_card(
                 score += 50.0
                 reasons.append("git-diff-anchor")
 
+    if efficacy is not None:
+        hurt = int(efficacy.get("hurt") or 0)
+        helped = int(efficacy.get("helped") or 0)
+        if hurt > helped:
+            score -= 60.0
+            reasons.append("efficacy-hurt")
+
     upd_dt = parse_iso_datetime(str(card.get("updated_at") or ""))
     if upd_dt is not None:
         age_days = max(0.0, (now - upd_dt).total_seconds() / 86400.0)
@@ -262,6 +277,7 @@ def _load_global_cards(
     rel_cwd: str = "",
     changed_paths: set[str] | None = None,
     now: datetime | None = None,
+    efficacy_map: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     if conn is None:
         return []
@@ -311,6 +327,7 @@ def _load_global_cards(
             rel_cwd=rel_cwd,
             changed_paths=changed_paths or set(),
             now=ref_now,
+            efficacy=(efficacy_map or {}).get(cand["card_id"]),
         )
         cand["score"] = sc
         cand["score_reasons"] = sc_reasons
@@ -383,6 +400,7 @@ def run_warmup(
     budget: int | None = None,
     explain: bool = False,
     git_diff_boost: bool | None = None,
+    track_efficacy: bool = True,
 ) -> dict[str, Any]:
     """Assemble budgeted, context-scored, nonce-fenced warmup context for the current directory."""
     t0 = time.monotonic()
@@ -419,8 +437,10 @@ def run_warmup(
     untrusted_notice = ""
     proj_cards: list[dict[str, Any]] = []
     changed_paths: set[str] = set()
+    efficacy_map: dict[str, dict[str, Any]] = {}
 
     try:
+        efficacy_map = get_efficacy_map(conn)
         repo_trusted = bool(project_root is not None and is_project_trusted(conn, project_root))
         if use_git_diff and project_root is not None:
             if repo_trusted:
@@ -446,6 +466,7 @@ def run_warmup(
                             rel_cwd=rel_cwd,
                             changed_paths=changed_paths,
                             now=ref_now,
+                            efficacy=efficacy_map.get(str(pcard["card_id"])),
                         )
                         pcard["score"] = sc
                         pcard["score_reasons"] = sc_reasons
@@ -470,6 +491,7 @@ def run_warmup(
             rel_cwd=rel_cwd,
             changed_paths=changed_paths,
             now=ref_now,
+            efficacy_map=efficacy_map,
         )
         explain_lines.append(f"global candidate cards: {len(global_cards)}")
     finally:
@@ -495,6 +517,13 @@ def run_warmup(
         explain=explain,
         explain_lines=explain_lines,
     )
+    if selected and not explain and track_efficacy:
+        record_warmup_injections(
+            cfg.db_path,
+            [str(c["card_id"]) for c in selected if c.get("card_id")],
+            ref_now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            busy_timeout_ms=20,
+        )
     elapsed_ms = round((time.monotonic() - t0) * 1000, 2)
     return {
         "cards": selected,

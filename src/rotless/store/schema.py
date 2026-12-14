@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 def get_document_columns(conn: sqlite3.Connection) -> set[str]:
@@ -105,11 +105,23 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_chunk_embeddings_model_hash ON chunk_embeddings(model, text_hash)",
+    """
+    CREATE TABLE IF NOT EXISTS card_efficacy (
+        card_id TEXT PRIMARY KEY,
+        injections INTEGER NOT NULL DEFAULT 0,
+        last_injected_at TEXT NOT NULL DEFAULT '',
+        helped INTEGER NOT NULL DEFAULT 0,
+        no_effect INTEGER NOT NULL DEFAULT 0,
+        hurt INTEGER NOT NULL DEFAULT 0,
+        last_verdict TEXT NOT NULL DEFAULT '',
+        last_verdict_at TEXT NOT NULL DEFAULT ''
+    )
+    """,
 )
 
 
 def init_schema(conn: sqlite3.Connection) -> None:
-    """Create all v4 tables, indexes, FTS5 virtual table, and delete trigger within the active transaction."""
+    """Create all v5 tables, indexes, FTS5 virtual table, and delete trigger within the active transaction."""
     for stmt in _SCHEMA_STATEMENTS:
         conn.execute(stmt)
 
@@ -128,9 +140,12 @@ def migrate_schema(conn: sqlite3.Connection, from_version: int) -> None:
         if "aliases" not in cols:
             conn.execute("ALTER TABLE documents ADD COLUMN aliases TEXT NOT NULL DEFAULT '[]'")
     if 0 < from_version < SCHEMA_VERSION:
-        # Record pre-upgrade schema version so sync knows existing memory rows need reindexing.
+        # Record pre-upgrade schema version, preserving any lower un-reindexed version from prior upgrades.
         conn.execute(
             "INSERT INTO sync_meta(key, value) VALUES ('indexed_schema_version', ?) "
-            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            "ON CONFLICT(key) DO UPDATE SET value = CASE "
+            "WHEN CAST(sync_meta.value AS INTEGER) > 0 "
+            "AND CAST(sync_meta.value AS INTEGER) < CAST(excluded.value AS INTEGER) "
+            "THEN sync_meta.value ELSE excluded.value END",
             (str(from_version),),
         )

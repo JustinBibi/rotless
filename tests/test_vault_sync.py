@@ -297,3 +297,357 @@ def test_maybe_auto_sync_detects_branch_swap_with_same_count_and_older_mtime(
     assert search_fts(conn, "quicksilver", scope="memory")
     assert search_fts(conn, "xylophone", scope="memory") == []
     conn.close()
+
+
+def test_decoupled_memories_dir_config_permissions_and_symlink_rejection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import os
+    import stat
+
+    from rotless.config import ensure_memories_dir
+
+    fake_home = tmp_path / "user_home"
+    fake_home.mkdir(mode=0o700)
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    rot_home = tmp_path / "rotless_home"
+    rot_home.mkdir(mode=0o700)
+    cfg_path = rot_home / "config.toml"
+
+    # 1. Tilde path expands cleanly and preserves existing 0755 permissions on custom dir.
+    custom_vault = fake_home / "synced-memories"
+    custom_vault.mkdir(mode=0o755)
+    os.chmod(custom_vault, 0o755)  # noqa: S103
+    cfg_path.write_text('[storage]\nmemories_dir = "~/synced-memories"\n', encoding="utf-8")
+    os.chmod(cfg_path, 0o600)
+
+    cfg = load_config(rot_home)
+    assert cfg.is_custom_memories_dir is True
+    assert cfg.memories_dir == custom_vault
+    assert ensure_memories_dir(cfg) == custom_vault
+    assert stat.S_IMODE(custom_vault.stat().st_mode) == 0o755
+
+    # Cards write into custom_vault while SQLite index & lock remain in data_dir.
+    added = add_card(cfg, "Decoupled vault rule.", tags="global", title="Decoupled card")
+    card_path = Path(added["path"])
+    assert card_path.parent == custom_vault
+    assert cfg.db_path.parent == rot_home
+    assert cfg.sync_lock_path.parent == rot_home
+    assert stat.S_IMODE(custom_vault.stat().st_mode) == 0o755
+
+    # 2. Missing custom dir is created with 0700.
+    missing_vault = tmp_path / "new-custom-vault"
+    cfg_path.write_text(f'[storage]\nmemories_dir = "{missing_vault}"\n', encoding="utf-8")
+    cfg_new = load_config(rot_home)
+    assert cfg_new.is_custom_memories_dir is True
+    ensure_memories_dir(cfg_new)
+    assert missing_vault.is_dir()
+    assert stat.S_IMODE(missing_vault.stat().st_mode) == 0o700
+
+    # 3. Relative path rejected with loud stderr warning and falls back to data_dir/memories.
+    cfg_path.write_text('[storage]\nmemories_dir = "relative/memories"\n', encoding="utf-8")
+    capsys.readouterr()
+    cfg_rel = load_config(rot_home)
+    err = capsys.readouterr().err
+    assert "must be an absolute path" in err
+    assert cfg_rel.is_custom_memories_dir is False
+    assert cfg_rel.memories_dir == rot_home / "memories"
+
+    # 4. Symlink root refused across ensure_memories_dir, add_card, delete_card, and sync.
+    real_target = tmp_path / "real_target"
+    real_target.mkdir(mode=0o700)
+    (real_target / "seed.md").write_text(
+        '---\nid: "sym-seed"\ntitle: "Symlink Seed"\ntags: ["global"]\n---\n\nShould not sync.\n',
+        encoding="utf-8",
+    )
+    sym_vault = tmp_path / "sym-memories"
+    sym_vault.symlink_to(real_target)
+    cfg_path.write_text(f'[storage]\nmemories_dir = "{sym_vault}"\n', encoding="utf-8")
+    cfg_sym = load_config(rot_home)
+    with pytest.raises(OSError, match="Refusing symlink"):
+        ensure_memories_dir(cfg_sym)
+    with pytest.raises(OSError, match="Refusing symlink"):
+        add_card(cfg_sym, "Blocked write.", tags="global")
+    with pytest.raises(OSError, match="Refusing symlink root"):
+        delete_card(cfg_sym, added["card_id"])
+    assert card_path.is_file()
+
+    # Sync with symlinked memories_dir warns and preserves existing global docs instead of wiping index.
+    sync_warns: list[str] = []
+    sync_res = run_sync(cfg_sym, scope="memory", force=True, warn=sync_warns.append)
+    assert sync_res["scopes"]["memory"]["updated"] == 0
+    assert sync_res["scopes"]["memory"]["removed"] == 0
+    assert any("symlink root" in w for w in sync_warns)
+
+    # 5. status and init with custom 0755 memories_dir preserve permissions and report vault path.
+    from rotless.cli import main
+
+    cfg_path.write_text('[storage]\nmemories_dir = "~/synced-memories"\n', encoding="utf-8")
+    os.chmod(cfg_path, 0o600)
+    assert main(["--home", str(rot_home), "init", "-y"]) == 0
+    capsys.readouterr()
+    assert stat.S_IMODE(custom_vault.stat().st_mode) == 0o755
+
+    assert main(["--home", str(rot_home), "status"]) == 0
+    st_text = capsys.readouterr().out
+    assert str(custom_vault) in st_text
+
+    import json as _json
+
+    assert main(["--home", str(rot_home), "status", "--json"]) == 0
+    st_json = _json.loads(capsys.readouterr().out)
+    assert st_json["memories_dir"] == str(custom_vault)
+
+
+def test_collect_memories_permission_error_preserves_global_docs(
+    cfg: RotlessConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import rotless.sources as sources_mod
+
+    added = add_card(cfg, "Protected global rule.", tags="global", title="Protected Global")
+
+    def _deny_scandir(_path: Path):
+        raise PermissionError("simulated EACCES")
+
+    monkeypatch.setattr(sources_mod.os, "scandir", _deny_scandir)
+    warns: list[str] = []
+    res = run_sync(cfg, scope="memory", warn=warns.append)
+    assert res["scopes"]["memory"]["removed"] == 0
+    assert any("permission error" in w for w in warns)
+
+    conn = connect_ro(cfg.db_path)
+    assert conn is not None
+    assert search_fts(conn, "Protected global rule", scope="memory")
+    conn.close()
+    assert Path(added["path"]).is_file()
+
+
+def test_schema_v4_to_v5_migration_and_multistep_indexed_schema_version(
+    cfg: RotlessConfig,
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    from rotless.store import (
+        SCHEMA_VERSION,
+        connect_rw,
+        get_sync_meta,
+        has_efficacy_table,
+    )
+
+    # 1. Real v4 -> v5 connect_rw migration upgrades user_version=5 and creates card_efficacy.
+    v4_db = tmp_path / "upgrade_v4.sqlite"
+    c4 = sqlite3.connect(str(v4_db))
+    c4.execute("PRAGMA user_version = 4")
+    c4.execute("CREATE TABLE sync_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    # Simulate prior v2 -> v4 upgrade that has not yet been reindexed by sync.
+    c4.execute("INSERT INTO sync_meta(key, value) VALUES ('indexed_schema_version', '2')")
+    c4.commit()
+    c4.close()
+
+    rw = connect_rw(v4_db)
+    try:
+        assert int(rw.execute("PRAGMA user_version").fetchone()[0]) == SCHEMA_VERSION == 5
+        assert has_efficacy_table(rw) is True
+        # Multi-step v2 -> v4 -> v5 must preserve the lower '2' marker so aliases reindex still triggers.
+        assert get_sync_meta(rw, "indexed_schema_version") == "2"
+    finally:
+        rw.close()
+
+    # 2. Non-memory scoped sync (scope='session') must NOT clobber pending indexed_schema_version='2'.
+    add_card(cfg, "Legacy alias card.", tags="global", aliases=["legacy-tok"])
+    rw2 = connect_rw(cfg.db_path)
+    try:
+        rw2.execute(
+            "INSERT INTO sync_meta(key, value) VALUES ('indexed_schema_version', '2') "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+        )
+        rw2.commit()
+    finally:
+        rw2.close()
+
+    run_sync(cfg, scope="session")
+    ro = connect_ro(cfg.db_path)
+    assert ro is not None
+    assert get_sync_meta(ro, "indexed_schema_version") == "2"
+    ro.close()
+
+    run_sync(cfg, scope="memory")
+    ro2 = connect_ro(cfg.db_path)
+    assert ro2 is not None
+    assert get_sync_meta(ro2, "indexed_schema_version") == str(SCHEMA_VERSION)
+    ro2.close()
+
+    # 3. connect_rw refuses symlinked -wal and -shm sidecars.
+    outside_wal = tmp_path / "outside.wal"
+    outside_wal.write_bytes(b"keep")
+    wal_sym = Path(f"{cfg.db_path}-wal")
+    if wal_sym.exists() or wal_sym.is_symlink():
+        wal_sym.unlink()
+    wal_sym.symlink_to(outside_wal)
+    try:
+        with pytest.raises(OSError, match="Refusing symlink database"):
+            connect_rw(cfg.db_path)
+    finally:
+        wal_sym.unlink()
+
+
+def test_supersede_confinement_demoted_guards_and_verify_demoted_verdicts(
+    cfg: RotlessConfig,
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    from rotless.models import ChunkSpec, DocSpec
+    from rotless.store import connect_rw, upsert_document
+    from rotless.vault import archive_card
+
+    active = add_card(cfg, "Active card content.", tags="global", title="Active Card")
+    other = add_card(cfg, "Replacement card content.", tags="global", title="Other Card")
+
+    # 1. Archiving 'other' blocks superseding 'active' by 'other', and blocks hurt/no_effect verdicts on 'other'.
+    archive_card(cfg, other["card_id"])
+    with pytest.raises(ValueError, match="archived"):
+        supersede_card(cfg, active["card_id"], by_id=other["card_id"], apply=True)
+    with pytest.raises(ValueError, match="archived"):
+        verify_card(cfg, other["card_id"], verdict="hurt")
+    with pytest.raises(ValueError, match="archived"):
+        verify_card(cfg, other["card_id"], verdict="no_effect")
+
+    # 2. Cannot supersede an already-archived card.
+    with pytest.raises(ValueError, match="archived"):
+        supersede_card(cfg, other["card_id"], new_content="Should fail.", apply=True)
+
+    # 3. Cannot supersede by a non-memory (session) document.
+    rw = connect_rw(cfg.db_path)
+    try:
+        upsert_document(
+            rw,
+            DocSpec(
+                doc_id="session:claude:sess-nonmem",
+                card_id="sess-nonmem",
+                scope="session",
+                origin="global",
+                project_root="",
+                repo_key="",
+                source="claude",
+                title="Session Doc",
+                path="",
+                tags=["claude"],
+                source_session="claude:sess-nonmem",
+                source_ref="",
+                mtime=1.0,
+                content_hash="abc",
+                updated_at="2026-01-01T00:00:00Z",
+                chunks=[ChunkSpec(0, 1, 1, "2026-01-01T00:00:00Z", "Session body", "h1")],
+            ),
+        )
+        rw.commit()
+    finally:
+        rw.close()
+
+    with pytest.raises(ValueError, match="non-memory"):
+        supersede_card(cfg, active["card_id"], by_id="session:claude:sess-nonmem", apply=True)
+
+    # 4. Out-of-vault old_path fails confinement BEFORE reading outside file or creating orphan card.
+    outside_secret = tmp_path / "outside_secret.md"
+    outside_secret.write_text("---\ntitle: Outside\n---\n\nTOP_SECRET_OUTSIDE_CONTENT\n", encoding="utf-8")
+    before_files = set(cfg.memories_dir.glob("*.md"))
+    conn = sqlite3.connect(str(cfg.db_path))
+    try:
+        conn.execute("UPDATE documents SET path = ? WHERE card_id = ?", (str(outside_secret), active["card_id"]))
+        conn.commit()
+    finally:
+        conn.close()
+
+    with pytest.raises(OSError, match="escapes"):
+        supersede_card(cfg, active["card_id"], new_content="Replacement body.", apply=False)
+    with pytest.raises(OSError, match="escapes"):
+        supersede_card(cfg, active["card_id"], new_content="Replacement body.", apply=True)
+    # Zero orphan cards created on disk.
+    assert set(cfg.memories_dir.glob("*.md")) == before_files
+
+
+def test_verify_verdict_semantics_and_schema_v5_persistence(
+    cfg: RotlessConfig,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+    import sqlite3
+
+    from rotless.cli import main
+    from rotless.store import SCHEMA_VERSION, get_efficacy_map, has_efficacy_table
+
+    fixed_now = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+    card = add_card(cfg, "Use WAL mode for concurrent reads.", tags="sqlite", title="WAL mode rule")
+    fpath = Path(card["path"])
+    before_bytes = fpath.read_bytes()
+    before_mtime = fpath.stat().st_mtime_ns
+
+    # 1. no_effect and hurt update SQLite ONLY and leave Markdown completely untouched.
+    res_ne = verify_card(cfg, card["card_id"], verdict="no_effect", now=fixed_now)
+    assert res_ne["markdown_updated"] is False
+    assert res_ne["verdict"] == "no_effect"
+    assert res_ne["efficacy"]["no_effect"] == 1
+    assert res_ne["efficacy"]["last_verdict"] == "no_effect"
+    assert fpath.read_bytes() == before_bytes
+    assert fpath.stat().st_mtime_ns == before_mtime
+
+    res_hurt = verify_card(cfg, card["card_id"], verdict="hurt", now=fixed_now)
+    assert res_hurt["markdown_updated"] is False
+    assert res_hurt["efficacy"]["hurt"] == 1
+    assert res_hurt["efficacy"]["no_effect"] == 1
+    assert fpath.read_bytes() == before_bytes
+    assert fpath.stat().st_mtime_ns == before_mtime
+
+    # 2. Combining no_effect/hurt with stale flags fails fast with ValueError / CLI exit 2.
+    for bad_verdict in ("no_effect", "hurt"):
+        with pytest.raises(ValueError, match="Cannot combine"):
+            verify_card(cfg, card["card_id"], verdict=bad_verdict, clear_stale=True, now=fixed_now)
+        with pytest.raises(ValueError, match="Cannot combine"):
+            verify_card(cfg, card["card_id"], verdict=bad_verdict, extend_days=30, now=fixed_now)
+        with pytest.raises(ValueError, match="Cannot combine"):
+            verify_card(cfg, card["card_id"], verdict=bad_verdict, stale_after="2027-01-01", now=fixed_now)
+
+    rc_bad = main(["--home", str(cfg.data_dir), "verify", card["card_id"], "--verdict", "hurt", "--clear-stale"])
+    assert rc_bad == 2
+    capsys.readouterr()
+
+    # 3. helped updates BOTH SQLite and Markdown verified_at, and CLI --json returns efficacy summary.
+    rc_ok = main(["--home", str(cfg.data_dir), "verify", card["card_id"], "--verdict", "helped", "--json"])
+    assert rc_ok == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["markdown_updated"] is True
+    assert payload["verdict"] == "helped"
+    assert payload["efficacy"]["helped"] == 1
+    assert payload["efficacy"]["hurt"] == 1
+    assert "verified_at:" in fpath.read_text(encoding="utf-8")
+
+    # 4. card_efficacy survives sync --force (no ON DELETE CASCADE).
+    run_sync(cfg, scope="memory", force=True)
+    conn = connect_ro(cfg.db_path)
+    assert conn is not None
+    assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == SCHEMA_VERSION == 5
+    assert has_efficacy_table(conn) is True
+    eff_map = get_efficacy_map(conn)
+    conn.close()
+    assert eff_map[card["card_id"]]["helped"] == 1
+    assert eff_map[card["card_id"]]["hurt"] == 1
+    assert eff_map[card["card_id"]]["no_effect"] == 1
+
+    # 5. v4 DB backward compatibility on connect_ro (no card_efficacy table).
+    v4_db = cfg.data_dir / "v4_legacy.sqlite"
+    c4 = sqlite3.connect(str(v4_db))
+    c4.execute("PRAGMA user_version = 4")
+    c4.execute("CREATE TABLE sync_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    c4.commit()
+    c4.close()
+    ro4 = connect_ro(v4_db)
+    assert ro4 is not None
+    assert has_efficacy_table(ro4) is False
+    assert get_efficacy_map(ro4) == {}
+    ro4.close()

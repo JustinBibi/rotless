@@ -19,6 +19,7 @@ from .handoff import render_session_markdown, render_summary_table
 from .retrieval import search_hybrid, validate_rerank_request
 from .sessions import ALL_SOURCES, dispatch_find, dispatch_list, dispatch_load
 from .store import (
+    VALID_VERDICTS,
     connect_ro,
     is_project_trusted,
     resolve_document,
@@ -190,7 +191,7 @@ _WRITE_TOOL_DEFS: list[dict[str, Any]] = [
     },
     {
         "name": "rotless_verify",
-        "description": "Refresh verified_at on a memory card via CAS while guarding expired stale_after dates.",
+        "description": "Refresh verified_at on a memory card via CAS and/or record a local-only efficacy verdict (helped, no_effect, hurt).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -198,6 +199,11 @@ _WRITE_TOOL_DEFS: list[dict[str, Any]] = [
                 "stale_after": {"type": "string", "description": "Set new future YYYY-MM-DD or RFC3339 stale_after."},
                 "extend_days": {"type": "integer", "minimum": 1, "description": "Extend stale_after N days from today."},
                 "clear_stale": {"type": "boolean", "default": False},
+                "verdict": {
+                    "type": "string",
+                    "enum": ["helped", "no_effect", "hurt"],
+                    "description": "Optional efficacy verdict ('helped' refreshes verified_at + SQLite; 'no_effect'/'hurt' update SQLite only and cannot be combined with stale flags).",
+                },
             },
             "required": ["id"],
             "additionalProperties": False,
@@ -205,7 +211,7 @@ _WRITE_TOOL_DEFS: list[dict[str, Any]] = [
         "annotations": {
             "readOnlyHint": False,
             "destructiveHint": False,
-            "idempotentHint": True,
+            "idempotentHint": False,
             "openWorldHint": False,
         },
     },
@@ -399,12 +405,20 @@ def _tool_warmup(
     *,
     default_cwd: Path | None,
     warn: Callable[[str], None],
+    read_only: bool = False,
 ) -> str:
     _validate_tool_keys("rotless_warmup", args)
     eff_cwd = _resolve_cwd(_opt_str(args, "cwd"), default_cwd)
     budget = _opt_int(args, "budget", minimum=200)
     git_diff = _opt_bool(args, "git_diff")
-    res = run_warmup(cfg, cwd=eff_cwd, budget=budget, explain=False, git_diff_boost=git_diff)
+    res = run_warmup(
+        cfg,
+        cwd=eff_cwd,
+        budget=budget,
+        explain=False,
+        git_diff_boost=git_diff,
+        track_efficacy=not read_only,
+    )
     notice = str(res.get("untrusted_notice") or "").strip()
     if notice:
         warn(notice)
@@ -732,22 +746,6 @@ def _tool_add(cfg: RotlessConfig, args: dict[str, Any], *, default_cwd: Path | N
     return json.dumps(res, ensure_ascii=False, indent=2)
 
 
-def _check_target_card_trust(cfg: RotlessConfig, target_id: str) -> None:
-    conn = connect_ro(cfg.db_path, busy_timeout_ms=500)
-    if conn is None:
-        return
-    try:
-        row = resolve_document(conn, target_id)
-        if row is not None and str(row["origin"]) == "project":
-            proj_root = str(row["project_root"] or "").strip()
-            if not proj_root or not is_project_trusted(conn, Path(proj_root)):
-                raise ValueError(
-                    f"Refusing project-scoped MCP operation on untrusted repository '{proj_root or '<unknown>'}'."
-                )
-    finally:
-        conn.close()
-
-
 def _tool_verify(cfg: RotlessConfig, args: dict[str, Any]) -> str:
     _validate_tool_keys("rotless_verify", args)
     target_id = (_opt_str(args, "id") or "").strip()
@@ -756,13 +754,17 @@ def _tool_verify(cfg: RotlessConfig, args: dict[str, Any]) -> str:
     stale_after = _opt_str(args, "stale_after") or ""
     extend_days = _opt_int(args, "extend_days", minimum=1)
     clear_stale = _req_bool(args, "clear_stale", default=False)
-    _check_target_card_trust(cfg, target_id)
+    verdict = _opt_str(args, "verdict")
+    if verdict is not None and verdict not in VALID_VERDICTS:
+        raise ValueError(f"Invalid verdict '{verdict}'; expected one of: {', '.join(sorted(VALID_VERDICTS))}.")
     res = verify_card(
         cfg,
         target_id,
         stale_after=stale_after,
         extend_days=extend_days,
         clear_stale=clear_stale,
+        verdict=verdict,
+        require_trusted_project=True,
     )
     return json.dumps(res, ensure_ascii=False, indent=2)
 
@@ -778,9 +780,6 @@ def _tool_supersede(cfg: RotlessConfig, args: dict[str, Any], *, default_cwd: Pa
     title = _opt_str(args, "title") or ""
     verified = _req_bool(args, "verified", default=True)
     eff_cwd = _resolve_cwd(_opt_str(args, "cwd"), default_cwd)
-    _check_target_card_trust(cfg, old_id)
-    if by_id is not None:
-        _check_target_card_trust(cfg, by_id)
     res = supersede_card(
         cfg,
         old_id,
@@ -791,6 +790,7 @@ def _tool_supersede(cfg: RotlessConfig, args: dict[str, Any], *, default_cwd: Pa
         apply=True,
         verified=verified,
         cwd=eff_cwd,
+        require_trusted_project=True,
     )
     return json.dumps(res, ensure_ascii=False, indent=2)
 
@@ -819,7 +819,13 @@ class MCPServer:
 
     def _call_tool(self, name: str, args: dict[str, Any]) -> str:
         if name == "rotless_warmup":
-            return _tool_warmup(self.cfg, args, default_cwd=self.default_cwd, warn=self.warn)
+            return _tool_warmup(
+                self.cfg,
+                args,
+                default_cwd=self.default_cwd,
+                warn=self.warn,
+                read_only=self.read_only,
+            )
         if name == "rotless_search":
             return _tool_search(self.cfg, args, default_cwd=self.default_cwd, warn=self.warn)
         if name == "rotless_show":

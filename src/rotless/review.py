@@ -255,6 +255,14 @@ def _handle_supersede_choice(
         return "continue"
 
 
+def _render_candidate_preview(cand: ReviewCandidate, max_chars: int = 1200) -> str:
+    """Render the candidate Cue - Lesson - Evidence draft cleanly for interactive review."""
+    text = (cand.body or "").strip()
+    if len(text) <= max_chars:
+        return text
+    return text[: max(0, max_chars - 1)].rstrip() + "…"
+
+
 def run_review(
     cfg: RotlessConfig,
     *,
@@ -306,7 +314,7 @@ def run_review(
     for idx, cand in enumerate(pending, 1):
         print(f"\n--- [{idx}/{len(pending)}] ({cand.kind}) {cand.title} ---")
         print(f"Signal: {cand.signal_summary} | Tags: {', '.join(cand.tags)}")
-        print(cand.body[:500])
+        print(_render_candidate_preview(cand))
         while True:
             try:
                 choice = ask("\n[a]pprove  [l]ocal-save  [s]upersede  [e]dit  [i]gnore  [n]ext  [q]uit > ").strip().lower()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import email.utils
+import http.client
 import ipaddress
 import json
 import math
@@ -35,6 +36,8 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Reject HTTP 3xx redirects so Authorization headers and unredacted loopback payloads never leak."""
 
     def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        if fp is not None:
+            fp.close()
         raise RetrievalBackendError(f"Refusing HTTP {code} redirect from {req.full_url}.")
 
 
@@ -114,17 +117,17 @@ def _parse_retry_after(header_val: str | None) -> float | None:
     except ValueError:
         secs = None
     if secs is not None:
-        return secs if math.isfinite(secs) else None
+        return secs if math.isfinite(secs) and secs >= 0.0 else None
 
     try:
         dt = email.utils.parsedate_to_datetime(clean)
+        if dt is None:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = (dt.astimezone(timezone.utc) - datetime.now(timezone.utc)).total_seconds()
     except (TypeError, ValueError, IndexError, OverflowError):
         return None
-    if dt is None:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    delta = (dt.astimezone(timezone.utc) - datetime.now(timezone.utc)).total_seconds()
     return delta if math.isfinite(delta) else None
 
 
@@ -191,7 +194,7 @@ def _post_json(
                 eff_sleep(wait_sec)
                 continue
             raise RetrievalBackendError(f"HTTP {code} from {url}: {reason}") from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
             raise RetrievalBackendError(f"Request to {url} failed: {exc}") from exc
 
     if len(raw) > _MAX_RESPONSE_BYTES:

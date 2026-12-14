@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import time
 from datetime import datetime, timezone
@@ -195,21 +196,45 @@ def collect_memories(
     total_skipped = 0
     missing_projects: list[str] = []
 
-    if cfg.memories_dir.is_dir():
-        g_docs, g_ids, g_skip = _scan_memory_dir(
-            cfg.memories_dir,
-            cfg,
-            existing,
-            origin="global",
-            project_root="",
-            repo_key="",
-            force=force,
-            max_files=2000,
-            max_bytes=262144,
-        )
-        all_docs.extend(g_docs)
-        all_active.update(g_ids)
-        total_skipped += g_skip
+    mem_dir = cfg.memories_dir
+    if mem_dir.is_symlink():
+        if warn:
+            warn(f"Skipping global memories_dir: symlink root {mem_dir} is not allowed.")
+        # Preserve existing global docs when memories_dir is replaced by a symlink.
+        all_active.update(did for did in existing if did.startswith("mem:global:"))
+    else:
+        try:
+            is_mem_dir = mem_dir.is_dir()
+            if is_mem_dir:
+                # Probe readability explicitly because safe_iter_markdown swallows OSError.
+                with os.scandir(mem_dir) as it:
+                    next(it, None)
+        except PermissionError as exc:
+            if warn:
+                warn(f"Skipping global memories_dir {mem_dir} due to permission error: {exc}")
+            # Preserve existing global docs on transient permission failures.
+            all_active.update(did for did in existing if did.startswith("mem:global:"))
+            is_mem_dir = False
+        except OSError as exc:
+            if warn:
+                warn(f"Skipping global memories_dir {mem_dir}: {exc}")
+            is_mem_dir = False
+
+        if is_mem_dir:
+            g_docs, g_ids, g_skip = _scan_memory_dir(
+                mem_dir,
+                cfg,
+                existing,
+                origin="global",
+                project_root="",
+                repo_key="",
+                force=force,
+                max_files=2000,
+                max_bytes=262144,
+            )
+            all_docs.extend(g_docs)
+            all_active.update(g_ids)
+            total_skipped += g_skip
 
     for proj in trusted_projects:
         proj_root_str = str(proj.get("project_root") or "")

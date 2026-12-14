@@ -19,6 +19,8 @@ config_version = 1
 [storage]
 # Path precedence: --home > ROTLESS_HOME > data_dir > $XDG_DATA_HOME/rotless > ~/.local/share/rotless
 # data_dir = "~/.local/share/rotless"
+# Optional decoupled Markdown vault directory (absolute or ~ path; SQLite/locks stay in data_dir)
+# memories_dir = "~/syncthing/rotless-memories"
 session_ttl_days = 30
 chunk_chars = 750
 chunk_overlap = 120
@@ -37,14 +39,16 @@ max_items = 5
 [lint]
 duplicate_threshold = 0.65
 max_pinned_warning = 5
+min_efficacy_injections = 10
+check_ungrounded = false
 """
 
 _KNOWN_TOP_KEYS = frozenset({"config_version", "storage", "warmup", "review", "lint", "collections", "retrieval"})
 _KNOWN_SECTION_KEYS: dict[str, frozenset[str]] = {
-    "storage": frozenset({"data_dir", "session_ttl_days", "chunk_chars", "chunk_overlap"}),
+    "storage": frozenset({"data_dir", "memories_dir", "session_ttl_days", "chunk_chars", "chunk_overlap"}),
     "warmup": frozenset({"enabled", "max_chars", "max_cards", "include_global_fallback", "git_diff_boost"}),
     "review": frozenset({"default_days", "max_items"}),
-    "lint": frozenset({"duplicate_threshold", "max_pinned_warning"}),
+    "lint": frozenset({"duplicate_threshold", "max_pinned_warning", "min_efficacy_injections", "check_ungrounded"}),
     "retrieval": frozenset(
         {"mode", "scopes", "rrf_k", "fts_weight", "vector_weight", "max_vector_chunks", "embedding", "rerank"}
     ),
@@ -78,6 +82,7 @@ class StorageConfig:
     """Storage and chunking parameters."""
 
     data_dir: str = ""
+    memories_dir: str = ""
     session_ttl_days: int = 30
     chunk_chars: int = 750
     chunk_overlap: int = 120
@@ -108,6 +113,8 @@ class LintConfig:
 
     duplicate_threshold: float = 0.65
     max_pinned_warning: int = 5
+    min_efficacy_injections: int = 10
+    check_ungrounded: bool = False
 
 
 @dataclass(frozen=True)
@@ -188,7 +195,19 @@ class RotlessConfig:
         return frozenset(col.name for col in self.collections.values() if col.include_in_all)
 
     @property
+    def is_custom_memories_dir(self) -> bool:
+        raw = self.storage.memories_dir.strip()
+        if not raw:
+            return False
+        return Path(raw).expanduser().is_absolute()
+
+    @property
     def memories_dir(self) -> Path:
+        raw = self.storage.memories_dir.strip()
+        if raw:
+            expanded = Path(raw).expanduser()
+            if expanded.is_absolute():
+                return expanded
         return self.data_dir / "memories"
 
     @property
@@ -204,15 +223,49 @@ class RotlessConfig:
         return f"{self.storage.chunk_chars}:{self.storage.chunk_overlap}"
 
 
+def _chmod_dir_nofollow(path: Path, mode: int) -> None:
+    """Apply chmod to an existing non-symlink directory without symlink TOCTOU on POSIX."""
+    if os.name == "posix" and hasattr(os, "fchmod"):
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(str(path), flags)
+        except OSError as exc:
+            if path.is_symlink():
+                raise OSError(f"Refusing symlink directory: {path}") from exc
+            raise
+        try:
+            os.fchmod(fd, mode)
+        finally:
+            os.close(fd)
+        return
+    if path.is_symlink():
+        raise OSError(f"Refusing symlink directory: {path}")
+    os.chmod(path, mode)
+
+
 def ensure_private_dir(path: Path) -> Path:
     """Ensure directory exists with 0700 permissions, refusing symlinks."""
     if path.is_symlink():
         raise OSError(f"Refusing symlink directory: {path}")
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if path.is_symlink():
-        raise OSError(f"Refusing symlink directory: {path}")
-    os.chmod(path, 0o700)
+    _chmod_dir_nofollow(path, 0o700)
     return path
+
+
+def ensure_memories_dir(cfg: RotlessConfig) -> Path:
+    """Ensure global memories_dir exists, refusing symlinks and preserving existing custom dir permissions."""
+    mem_dir = cfg.memories_dir
+    if mem_dir.is_symlink():
+        raise OSError(f"Refusing symlink directory: {mem_dir}")
+    if not cfg.is_custom_memories_dir:
+        return ensure_private_dir(mem_dir)
+    if mem_dir.exists():
+        if not mem_dir.is_dir():
+            raise OSError(f"Configured memories_dir is not a directory: {mem_dir}")
+        return mem_dir
+    mem_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _chmod_dir_nofollow(mem_dir, 0o700)
+    return mem_dir
 
 
 def ensure_private_file(path: Path) -> None:
@@ -542,6 +595,25 @@ def _as_float(val: Any, default: float, minimum: float = 0.0, maximum: float = 1
         return default
 
 
+def parse_memories_dir_config(raw: dict[str, Any], default_dir: Path) -> tuple[str, list[str]]:
+    """Validate [storage].memories_dir, expanding ~ and rejecting non-string or relative paths."""
+    s_raw = raw.get("storage")
+    if not isinstance(s_raw, dict) or "memories_dir" not in s_raw or s_raw["memories_dir"] is None:
+        return "", []
+    raw_val = s_raw["memories_dir"]
+    if not isinstance(raw_val, str):
+        return "", [f"[storage].memories_dir must be a string; falling back to {default_dir}."]
+    stripped = raw_val.strip()
+    if not stripped:
+        return "", []
+    expanded = Path(stripped).expanduser()
+    if not expanded.is_absolute():
+        return "", [
+            f"[storage].memories_dir must be an absolute path (got '{stripped}'); falling back to {default_dir}."
+        ]
+    return str(expanded), []
+
+
 def load_config(home_override: str | Path | None = None, *, quiet: bool = False) -> RotlessConfig:
     """Load config.toml using stdlib tomllib with safe defaults and precedence."""
     cfg_path, forced_data_dir = _resolve_config_path(home_override)
@@ -569,8 +641,11 @@ def load_config(home_override: str | Path | None = None, *, quiet: bool = False)
     else:
         data_dir = _default_data_dir()
 
+    cfg_memories_dir, mem_warnings = parse_memories_dir_config(raw, data_dir / "memories")
+
     storage = StorageConfig(
         data_dir=cfg_data_dir,
+        memories_dir=cfg_memories_dir,
         session_ttl_days=_as_int(s_raw.get("session_ttl_days"), 30, minimum=0),
         chunk_chars=_as_int(s_raw.get("chunk_chars"), 750, minimum=100),
         chunk_overlap=_as_int(s_raw.get("chunk_overlap"), 120, minimum=0),
@@ -586,13 +661,37 @@ def load_config(home_override: str | Path | None = None, *, quiet: bool = False)
         default_days=_as_int(r_raw.get("default_days"), 14, minimum=1),
         max_items=_as_int(r_raw.get("max_items"), 5, minimum=1),
     )
+
+    lint_warnings: list[str] = []
+    raw_min_eff = l_raw.get("min_efficacy_injections")
+    if raw_min_eff is None:
+        min_eff_inj = 10
+    elif isinstance(raw_min_eff, bool) or not isinstance(raw_min_eff, int) or raw_min_eff < 1:
+        lint_warnings.append("[lint].min_efficacy_injections must be an integer >= 1; defaulting to 10.")
+        min_eff_inj = 10
+    else:
+        min_eff_inj = raw_min_eff
+
+    raw_check_ungrounded = l_raw.get("check_ungrounded", False)
+    if not isinstance(raw_check_ungrounded, bool):
+        lint_warnings.append("[lint].check_ungrounded must be a boolean; defaulting to false.")
+        check_ungrounded = False
+    else:
+        check_ungrounded = raw_check_ungrounded
+
     lint_cfg = LintConfig(
         duplicate_threshold=_as_float(l_raw.get("duplicate_threshold"), 0.65, minimum=0.1, maximum=1.0),
         max_pinned_warning=_as_int(l_raw.get("max_pinned_warning"), 5, minimum=1),
+        min_efficacy_injections=min_eff_inj,
+        check_ungrounded=check_ungrounded,
     )
     collections, col_warnings = parse_collections_config(raw)
     retrieval_cfg, ret_warnings, ret_errors = parse_retrieval_config(raw)
     if not quiet:
+        for mw in mem_warnings:
+            print(f"[rotless] WARN: {mw}", file=sys.stderr)
+        for lw in lint_warnings:
+            print(f"[rotless] WARN: {lw}", file=sys.stderr)
         for cw in col_warnings:
             print(f"[rotless] WARN: {cw}", file=sys.stderr)
         for rw in ret_warnings:

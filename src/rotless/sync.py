@@ -214,10 +214,8 @@ def _run_sync_locked(
     dry_run: bool = False,
     force: bool = False,
     warn: Callable[[str], None] | None = None,
-    progress: Callable[[str], None] | None = None,
-    sleep_fn: Callable[[float], None] | None = None,
-) -> dict[str, Any]:
-    """Execute sync while caller already holds cfg.sync_lock_path."""
+) -> tuple[dict[str, Any], bool, int]:
+    """Execute Phase 1 sync while caller holds cfg.sync_lock_path; return (summary, want_embed, restored_vecs)."""
     clean_col = (collection or "").strip() or None
     if clean_col is not None:
         if scope in ("memory", "session"):
@@ -299,7 +297,7 @@ def _run_sync_locked(
                 "removed": len(stale_ids),
                 "missing_projects": len(missing_projs),
             }
-        return summary
+        return summary, False, 0
 
     want_embed = (not dry_run) and (not no_embed) and cfg.retrieval.mode == "hybrid"
     candidate_hashes: set[str] = set()
@@ -339,7 +337,8 @@ def _run_sync_locked(
             summary["total_removed"] += len(stale_ids)
         restored_vecs = _restore_cached_chunk_vectors(conn, cfg, cached_vectors, _now_iso()) if want_embed else 0
         set_sync_meta(conn, "chunk_config_sig", cfg.chunk_config_sig)
-        set_sync_meta(conn, "indexed_schema_version", str(SCHEMA_VERSION))
+        if "memory" in collected or prev_schema is None:
+            set_sync_meta(conn, "indexed_schema_version", str(SCHEMA_VERSION))
         conn.commit()
     except Exception:
         conn.rollback()
@@ -347,17 +346,7 @@ def _run_sync_locked(
     finally:
         conn.close()
 
-    if want_embed:
-        emb_res = _sync_missing_embeddings(cfg, warn=warn, progress=progress, sleep_fn=sleep_fn)
-        summary["embedding"] = {
-            "reused": restored_vecs,
-            "embedded": emb_res["embedded"],
-            "remaining": emb_res["remaining"],
-            "batches_completed": emb_res["batches_completed"],
-            "batches_total": emb_res["batches_total"],
-            "skipped_error": emb_res["skipped_error"],
-        }
-    return summary
+    return summary, want_embed, restored_vecs
 
 
 def run_sync(
@@ -377,7 +366,7 @@ def run_sync(
     """Incrementally synchronize memory vaults, sessions, and/or external reference collections."""
     ensure_private_dir(cfg.data_dir)
     if lock_held:
-        return _run_sync_locked(
+        summary, want_embed, restored_vecs = _run_sync_locked(
             cfg,
             scope=scope,
             collection=collection,
@@ -386,22 +375,33 @@ def run_sync(
             dry_run=dry_run,
             force=force,
             warn=warn,
-            progress=progress,
-            sleep_fn=sleep_fn,
         )
-    with file_lock(cfg.sync_lock_path):
-        return _run_sync_locked(
-            cfg,
-            scope=scope,
-            collection=collection,
-            include_reference=include_reference,
-            no_embed=no_embed,
-            dry_run=dry_run,
-            force=force,
-            warn=warn,
-            progress=progress,
-            sleep_fn=sleep_fn,
-        )
+    else:
+        with file_lock(cfg.sync_lock_path):
+            summary, want_embed, restored_vecs = _run_sync_locked(
+                cfg,
+                scope=scope,
+                collection=collection,
+                include_reference=include_reference,
+                no_embed=no_embed,
+                dry_run=dry_run,
+                force=force,
+                warn=warn,
+            )
+
+    if want_embed:
+        # Run embedding HTTP I/O under a dedicated lock so vault writes and auto-sync remain unblocked.
+        with file_lock(cfg.data_dir / ".embed.lock"):
+            emb_res = _sync_missing_embeddings(cfg, warn=warn, progress=progress, sleep_fn=sleep_fn)
+        summary["embedding"] = {
+            "reused": restored_vecs,
+            "embedded": emb_res["embedded"],
+            "remaining": emb_res["remaining"],
+            "batches_completed": emb_res["batches_completed"],
+            "batches_total": emb_res["batches_total"],
+            "skipped_error": emb_res["skipped_error"],
+        }
+    return summary
 
 
 def _norm_path(path_str: str) -> str:

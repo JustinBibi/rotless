@@ -126,20 +126,24 @@ def upsert_chunk_embeddings(
     rows: list[tuple[int, str, int, bytes]],
     created_at: str,
 ) -> None:
-    """Insert or update (chunk_id, model, text_hash, dims, vector, created_at) rows."""
+    """Insert or update (chunk_id, model, text_hash, dims, vector, created_at) rows if chunk still matches."""
     if not rows or not has_embeddings_table(conn):
         return
     conn.executemany(
         """
         INSERT INTO chunk_embeddings(chunk_id, model, text_hash, dims, vector, created_at)
-        VALUES (?, ?, ?, ?, ?, ?)
+        SELECT ?, ?, ?, ?, ?, ?
+        WHERE EXISTS (SELECT 1 FROM chunks WHERE chunk_id = ? AND text_hash = ?)
         ON CONFLICT(chunk_id, model) DO UPDATE SET
             text_hash = excluded.text_hash,
             dims = excluded.dims,
             vector = excluded.vector,
             created_at = excluded.created_at
         """,
-        [(chunk_id, model, text_hash, dims, sqlite3.Binary(vec_blob), created_at) for chunk_id, text_hash, dims, vec_blob in rows],
+        [
+            (chunk_id, model, text_hash, dims, sqlite3.Binary(vec_blob), created_at, chunk_id, text_hash)
+            for chunk_id, text_hash, dims, vec_blob in rows
+        ],
     )
 
 

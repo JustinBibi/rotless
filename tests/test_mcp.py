@@ -806,3 +806,168 @@ top_n = 10
         httpd.shutdown()
         httpd.server_close()
         t.join(timeout=2.0)
+
+
+def test_mcp_verify_verdict_semantics(cfg: RotlessConfig) -> None:
+    card = add_card(cfg, "MCP verdict rule.", tags="global", title="MCP Verdict Card")
+    fpath = Path(card["path"])
+    before_bytes = fpath.read_bytes()
+
+    resps_neg, _ = _run_mcp_lines(
+        cfg,
+        [
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "rotless_verify", "arguments": {"id": card["card_id"], "verdict": "hurt"}},
+                }
+            ),
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "rotless_verify",
+                        "arguments": {"id": card["card_id"], "verdict": "no_effect", "clear_stale": True},
+                    },
+                }
+            ),
+        ],
+        read_only=False,
+    )
+
+    verify_tool = next(t for t in resps_neg[0]["result"]["tools"] if t["name"] == "rotless_verify")
+    assert verify_tool["inputSchema"]["properties"]["verdict"]["enum"] == ["helped", "no_effect", "hurt"]
+    assert verify_tool["annotations"]["idempotentHint"] is False
+
+    # hurt -> SQLite only, Markdown untouched.
+    assert resps_neg[1]["result"]["isError"] is False
+    hurt_payload = json.loads(resps_neg[1]["result"]["content"][0]["text"])
+    assert hurt_payload["markdown_updated"] is False
+    assert hurt_payload["efficacy"]["hurt"] == 1
+    assert fpath.read_bytes() == before_bytes
+
+    # no_effect + clear_stale -> error.
+    assert resps_neg[2]["result"]["isError"] is True
+    assert "Cannot combine" in resps_neg[2]["result"]["content"][0]["text"]
+    assert fpath.read_bytes() == before_bytes
+
+    # Strict verdict validation rejects uppercase/padded/unknown values.
+    bad_verdicts, _ = _run_mcp_lines(
+        cfg,
+        [
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 31,
+                    "method": "tools/call",
+                    "params": {"name": "rotless_verify", "arguments": {"id": card["card_id"], "verdict": "HELPED"}},
+                }
+            ),
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 32,
+                    "method": "tools/call",
+                    "params": {"name": "rotless_verify", "arguments": {"id": card["card_id"], "verdict": " helped "}},
+                }
+            ),
+        ],
+        read_only=False,
+    )
+    for bresp in bad_verdicts:
+        assert bresp["result"]["isError"] is True
+        assert "Invalid verdict" in bresp["result"]["content"][0]["text"]
+
+    # helped -> updates Markdown verified_at + SQLite helped.
+    resps_pos, _ = _run_mcp_lines(
+        cfg,
+        [
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {"name": "rotless_verify", "arguments": {"id": card["card_id"], "verdict": "helped"}},
+                }
+            ),
+        ],
+        read_only=False,
+    )
+    assert resps_pos[0]["result"]["isError"] is False
+    helped_payload = json.loads(resps_pos[0]["result"]["content"][0]["text"])
+    assert helped_payload["markdown_updated"] is True
+    assert helped_payload["efficacy"]["helped"] == 1
+    assert helped_payload["efficacy"]["hurt"] == 1
+    assert "verified_at:" in fpath.read_text(encoding="utf-8")
+
+
+def test_mcp_fail_closed_untrusted_verify_supersede_and_readonly_warmup_zero_writes(
+    cfg: RotlessConfig,
+    fake_git_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import rotless.mcp_server as mcp_mod
+    from rotless.store import get_efficacy_map
+
+    global_card = add_card(cfg, "Global readonly warmup card.", title="Global RO Warmup", tags="global")
+    proj_card = add_card(cfg, "Project card to untrust.", title="Proj Untrust", tags="ci", local=True, cwd=fake_git_repo)
+
+    # 1. --read-only rotless_warmup performs zero SQLite writes (card_efficacy remains empty).
+    ro_resps, _ = _run_mcp_lines(
+        cfg,
+        [
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "rotless_warmup", "arguments": {"cwd": str(cfg.data_dir)}}}),
+        ],
+        read_only=True,
+    )
+    assert ro_resps[0]["result"]["isError"] is False
+    assert "Global RO Warmup" in ro_resps[0]["result"]["content"][0]["text"]
+    ro_conn = connect_ro(cfg.db_path)
+    assert ro_conn is not None
+    assert get_efficacy_map(ro_conn) == {}
+    ro_conn.close()
+
+    # Normal (read_only=False) rotless_warmup increments injection count.
+    rw_resps, _ = _run_mcp_lines(
+        cfg,
+        [
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "rotless_warmup", "arguments": {"cwd": str(cfg.data_dir)}}}),
+        ],
+        read_only=False,
+    )
+    assert rw_resps[0]["result"]["isError"] is False
+    ro_conn2 = connect_ro(cfg.db_path)
+    assert ro_conn2 is not None
+    assert get_efficacy_map(ro_conn2)[global_card["card_id"]]["injections"] == 1
+    ro_conn2.close()
+
+    # 2. Revoke trust in DB AND simulate connect_ro returning None in mcp_server:
+    # verify and supersede MUST still fail closed via locked connect_rw check inside vault.py.
+    conn = sqlite3.connect(str(cfg.db_path))
+    try:
+        conn.execute(
+            "UPDATE registered_projects SET trusted_at = NULL WHERE project_root = ?",
+            (str(fake_git_repo.resolve()),),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    monkeypatch.setattr(mcp_mod, "connect_ro", lambda *_a, **_kw: None)
+    blocked_resps, _ = _run_mcp_lines(
+        cfg,
+        [
+            json.dumps({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "rotless_verify", "arguments": {"id": proj_card["card_id"]}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "rotless_supersede", "arguments": {"old_id": proj_card["card_id"], "new_content": "Bypass attempt"}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "rotless_supersede", "arguments": {"old_id": global_card["card_id"], "by_id": proj_card["card_id"]}}}),
+        ],
+        read_only=False,
+    )
+    for resp in blocked_resps:
+        assert resp["result"]["isError"] is True
+        assert "untrusted repository" in resp["result"]["content"][0]["text"]

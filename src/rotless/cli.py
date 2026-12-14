@@ -46,7 +46,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
             no_scan=args.no_scan,
             as_json=args.json,
         )
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
@@ -177,7 +177,7 @@ def _cmd_sync(args: argparse.Namespace) -> int:
             warn=_warn,
             progress=None if args.json else _progress,
         )
-    except ValueError as exc:
+    except (ValueError, TimeoutError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
@@ -290,7 +290,11 @@ def _cmd_search(args: argparse.Namespace) -> int:
 
     if not args.no_sync and effective_scope != "reference":
         sync_scope = "all" if effective_scope in ("all", "session") else "memory"
-        maybe_auto_sync(cfg, scope=sync_scope, warn=_warn)
+        try:
+            maybe_auto_sync(cfg, scope=sync_scope, warn=_warn)
+        except TimeoutError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
 
     git_ctx = find_git_context()
     repo_key = sha256_text(str(git_ctx[1].resolve()))[:8] if git_ctx else ""
@@ -585,21 +589,56 @@ def _cmd_lint(args: argparse.Namespace) -> int:
     import json
 
     from .fs_atomic import CASConflictError
-    from .lint import fix_lint_issues, run_lint
+    from .lint import fix_lint_issues, run_interactive_lint, run_lint
     from .sync import maybe_auto_sync
 
     if args.apply and not args.fix:
         print("Error: --apply requires --fix.", file=sys.stderr)
         return 2
 
+    if args.interactive:
+        if args.fix or args.apply or args.json or args.format != "text":
+            print(
+                "Error: --interactive cannot be combined with --fix, --apply, --json, or --format.",
+                file=sys.stderr,
+            )
+            return 2
+        if not sys.stdin.isatty():
+            print("Error: --interactive requires an interactive TTY.", file=sys.stderr)
+            return 2
+
     fmt = "json" if args.json else args.format
+    check_ungrounded = True if args.check_ungrounded else None
     cfg = load_config(args.home)
     if not args.local and not args.no_sync:
-        maybe_auto_sync(cfg, scope="memory", warn=_warn)
+        try:
+            maybe_auto_sync(cfg, scope="memory", warn=_warn)
+        except TimeoutError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
+    if args.interactive:
+        try:
+            run_interactive_lint(
+                cfg,
+                local_only=args.local,
+                check_ungrounded=check_ungrounded,
+                no_sync=args.no_sync,
+                warn=_warn,
+            )
+        except (ValueError, OSError, CASConflictError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        return 0
 
     if args.fix:
         try:
-            res = fix_lint_issues(cfg, local_only=args.local, apply=args.apply)
+            res = fix_lint_issues(
+                cfg,
+                local_only=args.local,
+                apply=args.apply,
+                check_ungrounded=check_ungrounded,
+            )
         except (ValueError, OSError, CASConflictError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
@@ -622,7 +661,7 @@ def _cmd_lint(args: argparse.Namespace) -> int:
         return 0 if rep["is_healthy"] else 1
 
     try:
-        report = run_lint(cfg, local_only=args.local)
+        report = run_lint(cfg, local_only=args.local, check_ungrounded=check_ungrounded)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
@@ -646,6 +685,8 @@ def _cmd_lint(args: argparse.Namespace) -> int:
         ("insecure_permissions", "Security: overly permissive file modes"),
         ("duplicate_candidates", "Potential duplicate memories"),
         ("pinned_warnings", "Warnings: excessive pinned cards"),
+        ("low_efficacy_warnings", "Warnings: low-efficacy cards"),
+        ("ungrounded_cards", "Warnings: ungrounded cards"),
     )
     for key, label in labels:
         items = report.get(key) or []
@@ -670,6 +711,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             stale_after=args.stale_after,
             extend_days=args.extend,
             clear_stale=args.clear_stale,
+            verdict=args.verdict,
         )
     except (LookupError, ValueError, OSError, CASConflictError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -678,7 +720,22 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
+    eff = res.get("efficacy") or {}
+    if args.verdict in ("no_effect", "hurt"):
+        print(
+            f"Recorded verdict '{args.verdict}' for {res['doc_id']} "
+            f"(Markdown untouched; injections={eff.get('injections', 0)}, "
+            f"helped={eff.get('helped', 0)}, no_effect={eff.get('no_effect', 0)}, hurt={eff.get('hurt', 0)})"
+        )
+        return 0
     stale_info = f" (stale_after={res['stale_after']})" if res["stale_after"] else ""
+    if args.verdict == "helped":
+        print(
+            f"Verified {res['doc_id']} at {res['verified_at']}{stale_info} "
+            f"[verdict=helped; injections={eff.get('injections', 0)}, "
+            f"helped={eff.get('helped', 0)}, no_effect={eff.get('no_effect', 0)}, hurt={eff.get('hurt', 0)}]"
+        )
+        return 0
     print(f"Verified {res['doc_id']} at {res['verified_at']}{stale_info}")
     return 0
 
@@ -759,7 +816,7 @@ def _cmd_review(args: argparse.Namespace) -> int:
             no_sync=args.no_sync,
             as_json=args.json,
         )
-    except ValueError as exc:
+    except (ValueError, TimeoutError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
@@ -805,15 +862,24 @@ def _cmd_show(args: argparse.Namespace) -> int:
         aliases = normalize_aliases(parse_json_str_list(row["aliases"])) if "aliases" in row_keys else []
         p = Path(str(row["path"]))
         scope = str(row["scope"])
-        if scope == "memory" and p.is_file() and not p.is_symlink():
-            raw = p.read_text(encoding="utf-8")
-            meta, _ = parse_frontmatter(raw)
-            if "aliases" in meta:
-                aliases = normalize_aliases(meta.get("aliases"))
-            print(raw.rstrip())
-            if aliases:
-                print(f"\nAliases: {', '.join(aliases)}")
-            return 0
+        if scope == "memory" and p.exists():
+            origin = str(row["origin"] or "global")
+            proj_root = str(row["project_root"] or "").strip()
+            allowed_root = Path(proj_root) if (origin == "project" and proj_root) else cfg.memories_dir
+            try:
+                check_confined_path(p, allowed_root)
+            except OSError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 2
+            if p.is_file():
+                raw = p.read_text(encoding="utf-8")
+                meta, _ = parse_frontmatter(raw)
+                if "aliases" in meta:
+                    aliases = normalize_aliases(meta.get("aliases"))
+                print(raw.rstrip())
+                if aliases:
+                    print(f"\nAliases: {', '.join(aliases)}")
+                return 0
         if scope == "reference":
             if p.is_symlink():
                 print(f"Error: Refusing symlink target: {p}", file=sys.stderr)
@@ -1072,6 +1138,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
     payload: dict[str, Any] = {
         "version": __version__,
         "data_dir": str(cfg.data_dir),
+        "memories_dir": str(cfg.memories_dir),
         "db_path": str(cfg.db_path),
         "db_size_mb": db_size_mb,
         "counts": counts,
@@ -1094,6 +1161,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
         return 0
 
     print(f"rotless v{__version__} | data={cfg.data_dir} | db={db_size_mb:.2f} MB")
+    if cfg.is_custom_memories_dir:
+        print(f"  vault    : {cfg.memories_dir}")
     print(f"  memories : {counts['memory']} (last_sync={last_sync['memory']})")
     print(f"  sessions : {counts['session']} (last_sync={last_sync['session']})")
     if "reference" in counts:
@@ -1261,11 +1330,22 @@ def build_parser() -> argparse.ArgumentParser:
     # Hygiene & Trust
     s_lint = sub.add_parser(
         "lint",
-        help="Audit staleness, drifted anchors, leaked secrets, project paths, Unicode security, and permissions.",
+        help="Audit staleness, drifted anchors, leaked secrets, project paths, Unicode security, efficacy, and permissions.",
     )
     s_lint.add_argument("--local", action="store_true", help="Audit only current repository .rotless/memories/.")
     s_lint.add_argument("--fix", action="store_true", help="Preview deterministic fixes (pass --apply to write).")
     s_lint.add_argument("--apply", action="store_true", help="Apply fixes planned by --fix atomically.")
+    s_lint.add_argument(
+        "-i",
+        "--interactive",
+        action="store_true",
+        help="Interactively triage stale, drifted, duplicate, and low-efficacy findings via CAS.",
+    )
+    s_lint.add_argument(
+        "--check-ungrounded",
+        action="store_true",
+        help="Emit advisory warnings for active cards lacking source_session, source_ref, and anchors.",
+    )
     s_lint.add_argument("--no-sync", action="store_true")
     s_lint.add_argument("--format", choices=["text", "json", "github"], default="text")
     s_lint.add_argument("--json", action="store_true")
@@ -1280,11 +1360,17 @@ def build_parser() -> argparse.ArgumentParser:
     s_doc.add_argument("--json", action="store_true")
     s_doc.set_defaults(func=_cmd_doctor)
 
-    s_ver = sub.add_parser("verify", help="Refresh verified_at timestamp on a memory card via CAS.")
+    s_ver = sub.add_parser("verify", help="Refresh verified_at timestamp on a memory card via CAS and/or record efficacy verdict.")
     s_ver.add_argument("id")
     s_ver.add_argument("--stale-after", default="", help="Set new future YYYY-MM-DD or RFC3339 stale_after.")
     s_ver.add_argument("--extend", type=int, default=None, help="Extend stale_after N days from today.")
     s_ver.add_argument("--clear-stale", action="store_true", help="Remove stale_after from the card.")
+    s_ver.add_argument(
+        "--verdict",
+        choices=["helped", "no_effect", "hurt"],
+        default=None,
+        help="Record local-only efficacy verdict ('helped' refreshes verified_at; 'no_effect'/'hurt' updates SQLite only).",
+    )
     s_ver.add_argument("--json", action="store_true")
     s_ver.set_defaults(func=_cmd_verify)
 

@@ -102,6 +102,9 @@ def _apply_rerank(
     except RetrievalBackendError as exc:
         return candidates, False, f"rerank fallback: {exc}"
 
+    if pool and not ranked:
+        return candidates, False, "rerank fallback: endpoint returned 0 scored items"
+
     seen: set[int] = set()
     reranked_pool: list[dict[str, Any]] = []
     for idx, rel_score in ranked:
@@ -204,7 +207,8 @@ def search_hybrid(
     if not has_embeddings_table(conn):
         return _run_fts_path("chunk_embeddings table missing (schema < 4)")
 
-    cand_limit = max(limit * 4, 40)
+    pool_limit = max(limit, cfg.retrieval.rerank.top_n) if effective_rerank else limit
+    cand_limit = max(pool_limit * 4, 40)
     fts_pool = search_fts(
         conn,
         clean_query,
@@ -260,7 +264,6 @@ def search_hybrid(
     )
     if collapse_docs:
         fused = collapse_by_doc(fused)
-    pool_limit = max(limit, cfg.retrieval.rerank.top_n) if effective_rerank else limit
     deduped = dedupe_worktree_hits(fused, current_repo_key, pool_limit, collapse_docs=collapse_docs)
 
     retrieval_mode = "hybrid"

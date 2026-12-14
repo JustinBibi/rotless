@@ -10,20 +10,7 @@
 - **`v0.4.0` — Ecosystem, Migration & Diagnostics**: Zero-dependency stdio JSON-RPC 2.0 MCP server (`rotless mcp`, 5 read-only + 3 guarded write tools, `--read-only`, `--print-config`), bidirectional static-rule migration (`rotless import` / `rotless export` with loop-immune fenced markers), read-only & conservative `--fix` infrastructure diagnostics (`rotless doctor`), card `aliases` (Schema v3 with `1.5x` BM25 weight), and multi-dimensional `search` filters (`--type`, `--status`, `--origin local|project|global`, `--since`). Detailed specification: [`docs/plans/v0.4.0-plan.md`](docs/plans/v0.4.0-plan.md).
 - **`v0.5.0` — Unified Local Knowledge & Optional Hybrid Retrieval**: Read-only external knowledge collections (`[collections]` / `--scope reference` / `--collection`, symlink-confined, `include_in_all = false` default, excluded from `warmup`/`maybe_auto_sync`), opt-in stdlib-only hybrid semantic retrieval (`Schema v4` `chunk_embeddings`, `embedder.py` + `retrieval.py` with RRF + `0.4x` anti-rot demotion + optional rerank + offline FTS5 fallback, `api_key_env`-only auth, non-loopback `redact_secrets`), and Session GC whitelist interop (`rotless ls --protected-sessions`). Detailed specification: [`docs/plans/v0.5.0-plan.md`](docs/plans/v0.5.0-plan.md).
 - **`v0.5.1` — Hybrid Retrieval Ergonomics & Cloud Rate-Limit Resilience**: Per-batch SQLite embedding checkpoints (resume on backend outage or `Ctrl+C` exit `130`), sync-only bounded HTTP `429`/`502`/`503`/`504` retries with `Retry-After` (60s fast-fail cap) & inter-batch `batch_delay_ms` TPM pacing, optional asymmetric `document_task`/`query_task` hints, orthogonal `--rerank`/`--no-rerank` CLI & MCP `rerank` overrides (`fts` / `fts+rerank` / `hybrid` / `hybrid+rerank`), `doctor` on-demand rerank validation, and `status` reference/embedding coverage visibility. Detailed specification: [`docs/plans/v0.5.1-plan.md`](docs/plans/v0.5.1-plan.md).
-
----
-
-## Next Minor: `v0.6.0` — Anti-Rot 3.0, Closed-Loop Distillation & Decoupled Vault Path
-
-Detailed specification: [`docs/plans/v0.6.0-plan.md`](docs/plans/v0.6.0-plan.md).
-
-- **Decoupled Vault Path (`[storage].memories_dir`)**: Configure global Markdown `memories_dir` independently of local runtime `data_dir` (`index.sqlite` / `.sync.lock`) without symlinks, safely unlocking Syncthing and private Git workflows with `0755`-compatible permission guardrails.
-- **Distillation & Interactive Cleanup**:
-  - Pair error clusters with subsequent resolution/fix turns in `trace_audit.py` and structure `review` drafts around a **Cue – Lesson – Evidence** triplet, aligning `llms.txt` and agent skill templates accordingly.
-  - `rotless lint --interactive` stdlib TTY walkthrough across stale/unverified notes, drifted anchors, duplicates, and low-efficacy cards (CAS-safe actions plus confirmed `[d]elete`).
-- **Memory Efficacy & Anti-Pollution (`Anti-Rot 3.0`)**:
-  - Schema v5 local-only `card_efficacy` telemetry (`rotless verify --verdict helped|no_effect|hurt`, best-effort non-blocking warmup injection tracking, and gentle `-60` warmup demotion when `hurt > helped` without mutating Markdown prose on negative verdicts).
-  - Advisory `lint` checks for high-injection/zero-impact or hurt-heavy cards (`low_efficacy_warnings`) and opt-in ungrounded cards (`--check-ungrounded` / `[lint].check_ungrounded`).
+- **`v0.6.0` — Anti-Rot 3.0, Closed-Loop Distillation & Decoupled Vault Path**: Decoupled `[storage].memories_dir` (absolute/`~` path, symlink-confined, `0755`-compatible for Syncthing/Git while blocking `g+w`/`o+w`), error-to-resolution pairing (`1..6` turn lookahead) and `Cue – Lesson – Evidence` distillation across `trace_audit.py`/`review.py`/templates/`llms.txt`, Schema v5 local-only `card_efficacy` telemetry (best-effort 20ms WAL warmup injection tracking, `-60.0` demotion when `hurt > helped`, `verify --verdict helped|no_effect|hurt` & MCP `rotless_verify`, advisory `low_efficacy_warnings` & opt-in `ungrounded_cards`), and CAS-safe `rotless lint --interactive` (`-i`) TTY triage. Detailed specification: [`docs/plans/v0.6.0-plan.md`](docs/plans/v0.6.0-plan.md).
 
 ---
 

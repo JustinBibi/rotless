@@ -299,3 +299,144 @@ def test_warmup_untrusted_repo_blocks_git_diff_and_symlink_parent(
     rw.close()
     res_sym = run_warmup(cfg, cwd=sym_repo)
     assert "Secret Outside" not in res_sym["context_text"]
+
+
+def test_warmup_efficacy_injection_counting_explain_skip_and_hurt_demotion(
+    cfg: RotlessConfig,
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    from rotless.store import connect_ro, get_efficacy_map
+    from rotless.vault import verify_card
+
+    good = add_card(cfg, "Helpful debugging rule.", tags="global", title="Helpful Rule")
+    bad = add_card(cfg, "Misleading advice.", tags="global", title="Misleading Rule")
+
+    # 1. explain=True must NOT increment injections.
+    res_exp = run_warmup(cfg, cwd=tmp_path, explain=True)
+    assert len(res_exp["cards"]) == 2
+    conn = connect_ro(cfg.db_path)
+    assert conn is not None
+    assert get_efficacy_map(conn) == {}
+    conn.close()
+
+    # 2. Normal warmup increments injections for selected cards.
+    run_warmup(cfg, cwd=tmp_path, explain=False)
+    run_warmup(cfg, cwd=tmp_path, explain=False)
+    conn = connect_ro(cfg.db_path)
+    assert conn is not None
+    eff = get_efficacy_map(conn)
+    conn.close()
+    assert eff[good["card_id"]]["injections"] == 2
+    assert eff[bad["card_id"]]["injections"] == 2
+
+    # 3. High injections with helped=0 and hurt=0 does NOT auto-demote in warmup.
+    rw = connect_rw(cfg.db_path)
+    rw.execute("UPDATE card_efficacy SET injections = 20 WHERE card_id = ?", (bad["card_id"],))
+    rw.commit()
+    rw.close()
+    res_high_inj = run_warmup(cfg, cwd=tmp_path, explain=True)
+    by_id = {c["card_id"]: c for c in res_high_inj["cards"]}
+    assert "efficacy-hurt" not in by_id[bad["card_id"]]["score_reasons"]
+
+    # 4. hurt > helped applies -60.0 penalty and 'efficacy-hurt' reason.
+    verify_card(cfg, bad["card_id"], verdict="hurt")
+    res_hurt = run_warmup(cfg, cwd=tmp_path, explain=True)
+    by_id_hurt = {c["card_id"]: c for c in res_hurt["cards"]}
+    assert "efficacy-hurt" in by_id_hurt[bad["card_id"]]["score_reasons"]
+    assert by_id_hurt[good["card_id"]]["score"] - by_id_hurt[bad["card_id"]]["score"] >= 59.0
+
+    # 5. Once helped == hurt, demotion is lifted.
+    verify_card(cfg, bad["card_id"], verdict="helped")
+    res_tied = run_warmup(cfg, cwd=tmp_path, explain=True)
+    by_id_tied = {c["card_id"]: c for c in res_tied["cards"]}
+    assert "efficacy-hurt" not in by_id_tied[bad["card_id"]]["score_reasons"]
+
+    # 6. Holding an exclusive write lock on DB does NOT crash, stall, drop cards, or mutate injections.
+    conn_before = connect_ro(cfg.db_path)
+    assert conn_before is not None
+    eff_before = get_efficacy_map(conn_before)
+    conn_before.close()
+
+    blocker = sqlite3.connect(str(cfg.db_path), isolation_level=None)
+    try:
+        blocker.execute("BEGIN EXCLUSIVE")
+        res_locked = run_warmup(cfg, cwd=tmp_path, explain=False)
+        assert len(res_locked["cards"]) == 2
+    finally:
+        blocker.execute("ROLLBACK")
+        blocker.close()
+
+    conn_after = connect_ro(cfg.db_path)
+    assert conn_after is not None
+    eff_after = get_efficacy_map(conn_after)
+    conn_after.close()
+    assert eff_after[good["card_id"]]["injections"] == eff_before[good["card_id"]]["injections"]
+    assert eff_after[bad["card_id"]]["injections"] == eff_before[bad["card_id"]]["injections"]
+
+    # 7. track_efficacy=False skips SQLite injection counting cleanly.
+    res_notrack = run_warmup(cfg, cwd=tmp_path, explain=False, track_efficacy=False)
+    assert len(res_notrack["cards"]) == 2
+    conn_nt = connect_ro(cfg.db_path)
+    assert conn_nt is not None
+    eff_nt = get_efficacy_map(conn_nt)
+    conn_nt.close()
+    assert eff_nt[good["card_id"]]["injections"] == eff_before[good["card_id"]]["injections"]
+
+
+def test_warmup_on_v4_and_readonly_db_and_sidecar_symlink_guard(
+    cfg: RotlessConfig,
+    tmp_path: Path,
+) -> None:
+    import os
+    import sqlite3
+
+    from rotless.store import record_warmup_injections
+
+    card = add_card(cfg, "Legacy v4 warmup rule.", tags="global", title="Legacy V4 Rule")
+
+    # Drop card_efficacy and downgrade user_version to 4 to simulate an unmigrated v4 DB.
+    rw = sqlite3.connect(str(cfg.db_path))
+    try:
+        rw.execute("DROP TABLE card_efficacy")
+        rw.execute("PRAGMA user_version = 4")
+        rw.commit()
+    finally:
+        rw.close()
+
+    res_v4 = run_warmup(cfg, cwd=tmp_path, explain=False)
+    assert len(res_v4["cards"]) == 1
+    assert res_v4["cards"][0]["card_id"] == card["card_id"]
+
+    # Ensure warmup did NOT migrate the v4 DB.
+    ro = sqlite3.connect(str(cfg.db_path))
+    try:
+        assert int(ro.execute("PRAGMA user_version").fetchone()[0]) == 4
+    finally:
+        ro.close()
+
+    # Read-only DB file (0400) still returns warmup cards without failing.
+    os.chmod(cfg.db_path, 0o400)
+    try:
+        res_ro = run_warmup(cfg, cwd=tmp_path, explain=False)
+        assert len(res_ro["cards"]) == 1
+    finally:
+        os.chmod(cfg.db_path, 0o600)
+
+    # Missing DB must NOT be created by record_warmup_injections (?mode=rw).
+    missing_db = tmp_path / "never_created.sqlite"
+    assert record_warmup_injections(missing_db, [card["card_id"]], "2026-12-10T00:00:00Z") is False
+    assert not missing_db.exists()
+
+    # Symlinked -wal sidecar refused by record_warmup_injections.
+    outside_wal = tmp_path / "evil.wal"
+    outside_wal.write_bytes(b"keep")
+    wal_sym = Path(f"{cfg.db_path}-wal")
+    if wal_sym.exists() or wal_sym.is_symlink():
+        wal_sym.unlink()
+    wal_sym.symlink_to(outside_wal)
+    try:
+        assert record_warmup_injections(cfg.db_path, [card["card_id"]], "2026-12-10T00:00:00Z") is False
+    finally:
+        wal_sym.unlink()

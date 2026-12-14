@@ -36,8 +36,9 @@ def connect_ro(db_path: Path, busy_timeout_ms: int = 50) -> sqlite3.Connection |
 
 def connect_rw(db_path: Path, busy_timeout_ms: int = 5000) -> sqlite3.Connection:
     """Open SQLite in WAL mode, pre-creating with 0600 and migrating via PRAGMA user_version."""
-    if db_path.is_symlink():
-        raise OSError(f"Refusing symlink database: {db_path}")
+    for candidate in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
+        if candidate.is_symlink():
+            raise OSError(f"Refusing symlink database file: {candidate}")
     ensure_private_dir(db_path.parent)
     if not db_path.exists():
         fd = os.open(str(db_path), os.O_CREAT | os.O_RDWR, 0o600)

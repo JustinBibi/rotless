@@ -14,7 +14,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .config import RotlessConfig, find_unknown_config_keys, parse_collections_config, parse_retrieval_config
+from .config import (
+    RotlessConfig,
+    find_unknown_config_keys,
+    parse_collections_config,
+    parse_memories_dir_config,
+    parse_retrieval_config,
+)
 from .fs_atomic import file_lock, find_git_context, resolve_project_memories_dir
 from .store import (
     SCHEMA_VERSION,
@@ -83,28 +89,55 @@ def _check_config(cfg: RotlessConfig) -> dict[str, Any]:
             details={"path": str(p), "unknown_keys": unknown},
             remediation=f"Remove or fix unknown key(s) in {p}.",
         )
+    _, mem_warnings = parse_memories_dir_config(raw, cfg.data_dir / "memories")
+    if mem_warnings:
+        return _make_check(
+            "config",
+            "warn",
+            "; ".join(mem_warnings),
+            details={"path": str(p), "warnings": mem_warnings},
+            remediation=f"Set [storage].memories_dir in {p} to an absolute (or ~) directory path.",
+        )
     return _make_check("config", "pass", f"Valid config at {p}", details={"path": str(p)})
 
 
 def _check_permissions(cfg: RotlessConfig) -> dict[str, Any]:
-    targets: list[tuple[str, Path, int]] = [
-        ("data_dir", cfg.data_dir, 0o700),
-        ("memories_dir", cfg.memories_dir, 0o700),
-        ("config_dir", cfg.config_path.parent, 0o700),
-        ("db_path", cfg.db_path, 0o600),
-        ("db_wal", Path(f"{cfg.db_path}-wal"), 0o600),
-        ("db_shm", Path(f"{cfg.db_path}-shm"), 0o600),
-        ("config_path", cfg.config_path, 0o600),
+    targets: list[tuple[str, Path, int, bool]] = [
+        ("data_dir", cfg.data_dir, 0o700, True),
+        ("memories_dir", cfg.memories_dir, 0o700, True),
+        ("config_dir", cfg.config_path.parent, 0o700, True),
+        ("db_path", cfg.db_path, 0o600, False),
+        ("db_wal", Path(f"{cfg.db_path}-wal"), 0o600, False),
+        ("db_shm", Path(f"{cfg.db_path}-shm"), 0o600, False),
+        ("config_path", cfg.config_path, 0o600, False),
     ]
     symlinks: list[dict[str, str]] = []
+    not_dirs: list[dict[str, str]] = []
     loose: list[dict[str, str]] = []
-    for label, path, max_mode in targets:
+    for label, path, max_mode, expect_dir in targets:
         if path.is_symlink():
             symlinks.append({"name": label, "path": str(path)})
             continue
-        if not path.exists() or os.name != "posix":
+        if not path.exists():
+            continue
+        if expect_dir and not path.is_dir():
+            not_dirs.append({"name": label, "path": str(path)})
+            continue
+        if os.name != "posix":
             continue
         mode = stat.S_IMODE(path.stat().st_mode)
+        if label == "memories_dir" and cfg.is_custom_memories_dir:
+            # Custom decoupled memories_dir permits 0755 for Syncthing/Git; reject g+w/o+w and special bits.
+            if mode & ~0o755:
+                loose.append(
+                    {
+                        "name": label,
+                        "path": str(path),
+                        "mode": oct(mode),
+                        "expected": oct(mode & 0o755),
+                    }
+                )
+            continue
         if mode & ~max_mode:
             loose.append(
                 {
@@ -119,30 +152,39 @@ def _check_permissions(cfg: RotlessConfig) -> dict[str, Any]:
             "permissions",
             "fail",
             f"Symlink detected on private rotless path(s): {', '.join(s['path'] for s in symlinks)}",
-            details={"symlinks": symlinks, "loose": loose},
+            details={"symlinks": symlinks, "loose": loose, "not_dirs": not_dirs},
             remediation="Remove symlinks from rotless vault/DB/config paths.",
+        )
+    if not_dirs:
+        return _make_check(
+            "permissions",
+            "fail",
+            f"Expected directory but found non-directory on rotless path(s): {', '.join(n['path'] for n in not_dirs)}",
+            details={"symlinks": [], "loose": loose, "not_dirs": not_dirs},
+            remediation="Remove or move the conflicting file and ensure the configured path is a directory.",
         )
     if loose:
         return _make_check(
             "permissions",
             "warn",
             f"{len(loose)} private path(s) have overly permissive file mode(s).",
-            details={"symlinks": [], "loose": loose},
-            remediation="Run 'rotless doctor --fix --apply' to tighten permissions to 0700/0600.",
+            details={"symlinks": [], "loose": loose, "not_dirs": []},
+            remediation="Run 'rotless doctor --fix --apply' to tighten permissions.",
         )
     return _make_check("permissions", "pass", "Private vault, DB, and config permissions are strict.")
 
 
 def _check_sqlite_integrity(cfg: RotlessConfig) -> dict[str, Any]:
     dbp = cfg.db_path
-    if dbp.is_symlink():
-        return _make_check(
-            "sqlite_integrity",
-            "fail",
-            f"Refusing symlink SQLite database: {dbp}",
-            details={"path": str(dbp), "corrupt": False, "symlink": True},
-            remediation=f"Remove symlink {dbp} and run 'rotless sync --force'.",
-        )
+    for cand in (dbp, Path(f"{dbp}-wal"), Path(f"{dbp}-shm")):
+        if cand.is_symlink():
+            return _make_check(
+                "sqlite_integrity",
+                "fail",
+                f"Refusing symlink SQLite database file: {cand}",
+                details={"path": str(cand), "corrupt": False, "symlink": True},
+                remediation=f"Remove symlink {cand} and run 'rotless sync --force'.",
+            )
     if not dbp.exists():
         return _make_check(
             "sqlite_integrity",
@@ -755,13 +797,16 @@ def run_doctor(
     }
 
 
-def _read_preserved_state(db_path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Best-effort preservation of registered_projects and review_state before corrupt DB backup and rebuild."""
+def _read_preserved_state(
+    db_path: Path,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Best-effort preservation of registered_projects, review_state, and card_efficacy before rebuild."""
     conn = connect_ro(db_path, busy_timeout_ms=200)
     if conn is None:
-        return [], []
+        return [], [], []
     projects: list[dict[str, Any]] = []
     reviews: list[dict[str, Any]] = []
+    efficacy: list[dict[str, Any]] = []
     try:
         try:
             projects = [dict(r) for r in conn.execute("SELECT * FROM registered_projects").fetchall()]
@@ -771,39 +816,70 @@ def _read_preserved_state(db_path: Path) -> tuple[list[dict[str, Any]], list[dic
             reviews = [dict(r) for r in conn.execute("SELECT * FROM review_state").fetchall()]
         except sqlite3.Error:
             pass
+        try:
+            efficacy = [dict(r) for r in conn.execute("SELECT * FROM card_efficacy").fetchall()]
+        except sqlite3.Error:
+            pass
     finally:
         conn.close()
-    return projects, reviews
+    return projects, reviews, efficacy
 
 
 def _restore_preserved_state(
     db_path: Path,
     projects: list[dict[str, Any]],
     reviews: list[dict[str, Any]],
+    efficacy: list[dict[str, Any]] | None = None,
 ) -> None:
-    if not projects and not reviews:
+    eff_rows = efficacy or []
+    if not projects and not reviews and not eff_rows:
         return
     conn = connect_rw(db_path)
     try:
         for p in projects:
-            conn.execute(
-                "INSERT OR IGNORE INTO registered_projects(project_root, repo_key, repo_name, trusted_at, last_seen_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (p["project_root"], p["repo_key"], p["repo_name"], p.get("trusted_at"), p["last_seen_at"]),
-            )
+            try:
+                conn.execute(
+                    "INSERT OR IGNORE INTO registered_projects(project_root, repo_key, repo_name, trusted_at, last_seen_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (p["project_root"], p["repo_key"], p["repo_name"], p.get("trusted_at"), p["last_seen_at"]),
+                )
+            except (KeyError, TypeError, ValueError, sqlite3.Error):
+                continue
         for r in reviews:
-            conn.execute(
-                "INSERT OR IGNORE INTO review_state(candidate_hash, kind, action, decided_at, expires_at, target_doc_id) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (
-                    r["candidate_hash"],
-                    r["kind"],
-                    r["action"],
-                    r["decided_at"],
-                    r.get("expires_at") or "",
-                    r.get("target_doc_id") or "",
-                ),
-            )
+            try:
+                conn.execute(
+                    "INSERT OR IGNORE INTO review_state(candidate_hash, kind, action, decided_at, expires_at, target_doc_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        r["candidate_hash"],
+                        r["kind"],
+                        r["action"],
+                        r["decided_at"],
+                        r.get("expires_at") or "",
+                        r.get("target_doc_id") or "",
+                    ),
+                )
+            except (KeyError, TypeError, ValueError, sqlite3.Error):
+                continue
+        for e in eff_rows:
+            try:
+                conn.execute(
+                    "INSERT OR IGNORE INTO card_efficacy("
+                    "card_id, injections, last_injected_at, helped, no_effect, hurt, last_verdict, last_verdict_at"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        e["card_id"],
+                        int(e.get("injections") or 0),
+                        str(e.get("last_injected_at") or ""),
+                        int(e.get("helped") or 0),
+                        int(e.get("no_effect") or 0),
+                        int(e.get("hurt") or 0),
+                        str(e.get("last_verdict") or ""),
+                        str(e.get("last_verdict_at") or ""),
+                    ),
+                )
+            except (KeyError, TypeError, ValueError, sqlite3.Error):
+                continue
         conn.commit()
     finally:
         conn.close()
@@ -839,15 +915,21 @@ def _backup_corrupt_db(db_path: Path) -> Path:
 
 def _prepare_corrupt_db_rebuild(db_path: Path, warnings: list[str]) -> Path:
     """Preserve readable state, back up corrupt SQLite files with 0600 mode, and restore state."""
-    projects, reviews = _read_preserved_state(db_path)
+    projects, reviews, efficacy = _read_preserved_state(db_path)
     backup_path = _backup_corrupt_db(db_path)
-    if not projects and not reviews:
+    if not projects and not reviews and not efficacy:
         warnings.append(
             f"Corrupt SQLite index backed up to {backup_path}; recovered 0 registered_projects "
             "and 0 review_state entries. Prior trust/review state could not be read and may "
             "require re-running 'rotless trust'."
         )
-    _restore_preserved_state(db_path, projects, reviews)
+    elif not projects:
+        warnings.append(
+            f"Corrupt SQLite index backed up to {backup_path}; recovered 0 registered_projects "
+            f"(preserved {len(reviews)} review_state, {len(efficacy)} card_efficacy). "
+            "Prior repository trust could not be read and may require re-running 'rotless trust'."
+        )
+    _restore_preserved_state(db_path, projects, reviews, efficacy)
     return backup_path
 
 
@@ -951,23 +1033,29 @@ def _apply_doctor_fixes_locked(
             finally:
                 conn.close()
 
+        db_has_symlink = any(
+            p.is_symlink() for p in (cfg.db_path, Path(f"{cfg.db_path}-wal"), Path(f"{cfg.db_path}-shm"))
+        )
         if db_corrupt:
-            if cfg.db_path.exists() and not cfg.db_path.is_symlink():
+            if cfg.db_path.exists() and not db_has_symlink:
                 backup_path = _prepare_corrupt_db_rebuild(cfg.db_path, warnings)
                 for fix in fixes:
                     if fix["kind"] == "rebuild_corrupt_sqlite":
                         fix["backup_path"] = str(backup_path)
-            run_sync(cfg, scope="all", force=True, lock_held=True)
+            if not db_has_symlink:
+                run_sync(cfg, scope="all", force=True, lock_held=True)
         elif needs_fts_rebuild:
-            if cfg.db_path.is_file() and not cfg.db_path.is_symlink() and not _clear_fts_tables(cfg.db_path):
+            if cfg.db_path.is_file() and not db_has_symlink and not _clear_fts_tables(cfg.db_path):
                 backup_path = _prepare_corrupt_db_rebuild(cfg.db_path, warnings)
                 for fix in fixes:
                     if fix["kind"] == "rebuild_fts_index":
                         fix["fallback"] = "rebuild_corrupt_sqlite"
                         fix["backup_path"] = str(backup_path)
-            run_sync(cfg, scope="all", force=True, lock_held=True)
+            if not db_has_symlink:
+                run_sync(cfg, scope="all", force=True, lock_held=True)
         elif needs_schema_upgrade:
-            run_sync(cfg, scope="memory", force=False, lock_held=True)
+            if not db_has_symlink:
+                run_sync(cfg, scope="memory", force=False, lock_held=True)
 
 
 def fix_doctor_issues(

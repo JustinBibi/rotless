@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from ..config import DEFAULT_CONFIG_TOML, RotlessConfig, ensure_private_dir
+from ..config import DEFAULT_CONFIG_TOML, RotlessConfig, ensure_memories_dir, ensure_private_dir
 from ..fs_atomic import atomic_write_text
 from ..sessions import ALL_SOURCES, dispatch_list, dispatch_load
 from ..trace_audit import detect_correction_lang
@@ -92,7 +92,7 @@ def _ensure_base_files(cfg: RotlessConfig, *, dry_run: bool) -> list[str]:
     created: list[str] = []
     if not dry_run:
         ensure_private_dir(cfg.data_dir)
-        ensure_private_dir(cfg.memories_dir)
+        ensure_memories_dir(cfg)
         ensure_private_dir(cfg.config_path.parent)
     if not cfg.config_path.exists():
         if not dry_run:

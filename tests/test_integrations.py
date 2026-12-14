@@ -131,9 +131,13 @@ def test_init_updates_outdated_skill_and_cursor_templates_without_rewriting_hook
     assert not (fake_agent_home / ".claude" / "settings.json.rotless.1.bak").exists()
 
     expected_skill = load_template("SKILL.md")
+    assert "Cue – Lesson – Evidence" in expected_skill
+    assert "## Cue" in expected_skill and "## Lesson" in expected_skill and "## Evidence" in expected_skill
     for sp in skill_paths:
         assert sp.read_text(encoding="utf-8") == expected_skill
-    assert cursor_rule.read_text(encoding="utf-8") == load_template("cursor_rule.mdc")
+    expected_cursor = load_template("cursor_rule.mdc")
+    assert "Cue – Lesson – Evidence" in expected_cursor
+    assert cursor_rule.read_text(encoding="utf-8") == expected_cursor
 
     # Subsequent init is a clean no-op again.
     assert run_init(cfg, yes=True, no_scan=True, as_json=True, home=fake_agent_home, cwd=fake_git_repo) == 0

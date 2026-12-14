@@ -52,12 +52,12 @@ uv tool install --upgrade git+https://github.com/JustinBibi/rotless.git && rotle
 | **Edit or archive an existing card** | `rotless edit <id> --title "..." [--add-alias "..."] [--add-anchor "..."] [--verify]` / `rotless archive <id> [--unarchive]` | CAS-protected in-place edits and instant SQLite upsert. Always pass at least one field flag (bare `rotless edit <id>` launches `$EDITOR`). Non-interactive edits without `--verify` preserve old `verified_at`. |
 | **Graduate personal card to repo** | `rotless promote <id>` then `rotless promote <id> --apply` | Dry-run preview by default. Moves card into `.rotless/memories/` (`--keep-global` keeps & supersedes original). |
 | **Replace outdated knowledge** | `rotless supersede <old_id> "<new truth>" [--from-candidate <hash>]` then `--apply` | Dry-run diff by default; `--apply` uses SHA-256 CAS and demotes the old card (`0.4x` in search, excluded from `warmup`). |
-| **Confirm a card is still accurate** | `rotless verify <id>` | Refreshes `verified_at`. If `stale_after` already expired, requires `--extend <days>`, `--stale-after YYYY-MM-DD`, or `--clear-stale`. |
-| **Extract & resolve inbox lessons** | `rotless review --json [--project] [--source <agent>]` / `rotless review --mark <hash> --action ignored` | Non-interactive JSON inbox of high-signal error clusters & user corrections. Distill via `add --from-candidate` or dismiss via `--mark`. |
+| **Confirm or score card efficacy** | `rotless verify <id> [--verdict helped\|no_effect\|hurt]` | Default/`--verdict helped` refreshes Markdown `verified_at` (and increments local `helped` telemetry); `--verdict no_effect\|hurt` updates SQLite telemetry only without touching Markdown (cannot be combined with stale flags). |
+| **Extract & resolve inbox lessons** | `rotless review --json [--project] [--source <agent>]` / `rotless review --mark <hash> --action ignored` | Non-interactive JSON inbox pairing repeated error clusters with same-session fixes (`cue`/`lesson`/`evidence`/`resolution_turn`) and drafting **Cue – Lesson – Evidence** bodies. Distill via `add --from-candidate` or dismiss via `--mark`. |
 | **Resume work from another coding agent** | `rotless handoff list --json` / `rotless handoff show <session_id>` | Read-only access across Claude Code, Codex, Antigravity, Antigravity CLI, OpenCode, OpenClaw, and Hermes. |
-| **Preview SessionStart context** | `rotless warmup --explain [--git-diff]` | Shows context-scored card ranking (`priority`, `type`, `cwd`/anchor match), char/token budget, and trust status in `<15ms`. |
-| **Audit & repair vault health** | `rotless lint --json` / `rotless lint --format github` / `rotless lint --fix --apply` | CI exits `1` on stale cards, drifted anchors, leaked secrets, or project workstation paths. `--fix` never auto-redacts secrets. |
-| **Diagnose & repair infrastructure** | `rotless doctor --json` / `rotless doctor --fix --apply` | Checks `config.toml`, `0700`/`0600` perms, SQLite `quick_check` & FTS5 sync, orphaned projects, Tier 1 hooks/templates, and session readability. |
+| **Preview SessionStart context** | `rotless warmup --explain [--git-diff]` | Shows context-scored card ranking (`priority`, `type`, `cwd`/anchor match, `efficacy-hurt` demotion), char/token budget, and trust status in `<15ms`. `--explain` skips injection counting. |
+| **Audit & repair vault health** | `rotless lint --json [--check-ungrounded]` / `rotless lint --format github` / `rotless lint --fix --apply` / `rotless lint --interactive` | CI exits `1` on stale cards, drifted anchors, leaked secrets, or project workstation paths. Advisory `low_efficacy_warnings` and opt-in `ungrounded_cards` never break `is_healthy`. `--interactive` (`-i`) provides human TTY triage. |
+| **Diagnose & repair infrastructure** | `rotless doctor --json` / `rotless doctor --fix --apply` | Checks `config.toml`, `0700`/`0600` perms (`0755` on custom `[storage].memories_dir`), SQLite `quick_check` & FTS5 sync, orphaned projects, Tier 1 hooks/templates, session readability, `[collections]`, and `[retrieval]` config/coverage. |
 | **Import/export static rules** | `rotless import CLAUDE.md [--apply]` / `rotless export [-o AGENTS.md]` | Dry-run H2/H3 splitter on import (loop-immune against export markers); `export` updates only `<!-- rotless:begin -->...<!-- rotless:end -->` on `-o`. |
 | **Run or configure stdio MCP** | `rotless mcp [--read-only] [--cwd PATH]` / `rotless mcp --print-config` | Zero-dependency NDJSON MCP server (`rotless_warmup`, `rotless_search`, `rotless_show`, `rotless_handoff_*`, `rotless_add`, `rotless_verify`, `rotless_supersede`). |
 
@@ -75,11 +75,11 @@ uv tool install --upgrade git+https://github.com/JustinBibi/rotless.git && rotle
 - **`add` (alias `create`)**: `<content | -> [--title T] [--tags t1,t2] [--aliases a1,a2] [--type learning|pitfall|architecture|decision] [--priority pinned|high|normal|low] [--anchors "path[::sym],..."] [--local] [--allow-redacted] [--from-candidate HASH] [--stale-after YYYY-MM-DD] [--verified] [--source-session S] [--source-ref R] [--force] [--json]`
 - **`edit`**: `<id> [--title T] [--content TEXT|-] [--tags t1,t2] [--add-tag T] [--remove-tag T] [--aliases a1,a2] [--add-alias A] [--remove-alias A] [--type TYPE] [--priority pinned|high|normal|low] [--anchors A] [--add-anchor A] [--remove-anchor A] [--stale-after DATE | --clear-stale] [--verify] [--allow-redacted] [--json]`
 - **`archive`**: `<id> [--unarchive] [--json]`
-- **`verify`**: `<id> [--stale-after YYYY-MM-DD | --extend DAYS | --clear-stale] [--json]`
+- **`verify`**: `<id> [--stale-after YYYY-MM-DD | --extend DAYS | --clear-stale] [--verdict helped|no_effect|hurt] [--json]`
 - **`supersede`**: `<old_id> [new_content | -] [--by EXISTING_ID] [--tags ...] [--title ...] [--from-candidate HASH] [--apply] [--json]`
 - **`promote`**: `<id> [--keep-global] [--allow-redacted] [--force] [--apply] [--json]`
 - **`review`**: `[--days N] [-l N] [--source AGENT] [--project [PATH|NAME]] [--mark HASH --action approved|ignored|superseded [--target DOC_ID]] [--no-sync] [--json]`
-- **`lint`**: `[--local] [--fix] [--apply] [--format text|json|github] [--no-sync] [--json]`
+- **`lint`**: `[--local] [--fix] [--apply] [-i | --interactive] [--check-ungrounded] [--format text|json|github] [--no-sync] [--json]`
 - **`doctor`**: `[--fix] [--apply] [--json]`
 - **`import`**: `<file> [--split-level 2|3] [--local | --global] [--tags t1,t2] [--type TYPE] [--priority PRIORITY] [--verified] [--force] [--allow-redacted] [--apply] [--json]`
 - **`export`**: `[--format agents-md|claude-md|markdown] [-o PATH] [--append | --replace] [--verified-only] [--include-global] [--max-chars N] [--json]`
@@ -104,8 +104,14 @@ uv tool install --upgrade git+https://github.com/JustinBibi/rotless.git && rotle
 3. **Fail-Closed Team Writes**: When running `rotless add --local` or `rotless promote`, **never** bypass blocks with `--allow-redacted` blindly. Rewrite the note to remove tokens, credentials, and `/Users/<name>/...` or `/home/<name>/...` paths first.
 4. **Dry-Run Before Mutating**: `supersede`, `promote`, and `lint --fix` intentionally default to dry-run preview. Inspect the diff/preview (or JSON plan) first, then re-run with `--apply`.
 5. **Anti-Duplicate Discipline**: Search before `add`. If `add` exits `1` with a duplicate warning, prefer `rotless supersede <existing_id> "<updated truth>" --apply` instead of passing `--force`.
-6. **Non-Interactive Agent Usage**: Prefer `--json` on `status`, `search`, `review`, `lint`, `doctor`, and `handoff` so you never get stuck in interactive prompts (`review` without `--json` waits on stdin). For `rotless edit <id>`, always pass at least one field flag (e.g. `--title`, `--content`, `--add-alias`, `--add-anchor`, `--priority`, `--verify`) because bare `rotless edit <id>` opens `$EDITOR` and blocks headless agents.
+6. **Non-Interactive Agent Usage**: Prefer `--json` on `status`, `search`, `review`, `lint`, `doctor`, and `handoff` so you never get stuck in interactive prompts (`review` without `--json` and `lint --interactive` wait on stdin). For `rotless edit <id>`, always pass at least one field flag (e.g. `--title`, `--content`, `--add-alias`, `--add-anchor`, `--priority`, `--verify`) because bare `rotless edit <id>` opens `$EDITOR` and blocks headless agents.
 7. **MCP Fail-Closed Trust**: `rotless mcp` enforces read-only gating when `--read-only` is set, rejects `local=True` writes on untrusted repos without auto-trusting, and never exposes `trust`, `untrust`, or `rm`.
+8. **Distillation Structure (Soft Convention — `Cue – Lesson – Evidence`)**: When distilling new memory cards from debugging sessions or user corrections, prefer the concise 3-part structure:
+   - **`## Cue`**: The triggering error pattern, symptom, or decision context.
+   - **`## Lesson`**: The verified root-cause fix or actionable defensive check.
+   - **`## Evidence`**: Source session/turn pointer, code anchor, or redacted signal.
+   (Freeform cards remain fully supported — `rotless add` and `rotless lint` never reject cards without these headings.)
+9. **Decoupled Vault Path (`[storage].memories_dir`)**: Users may decouple global Markdown cards into a Syncthing/Git folder via `[storage].memories_dir` (absolute or `~` path; symlinks refused; `0755` allowed, `g+w`/`o+w` rejected) while SQLite `index.sqlite` and `.sync.lock` stay strictly local in `data_dir`.
 
 ---
 
