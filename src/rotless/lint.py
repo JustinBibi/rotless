@@ -157,12 +157,12 @@ def _check_permissions(cfg: RotlessConfig) -> list[dict[str, Any]]:
 _LINT_SELECT_V1 = (
     "SELECT doc_id, card_id, origin, project_root, title, tags, source_session, source_ref, path, "
     "updated_at, status, superseded_by, stale_after, verified_at "
-    "FROM documents WHERE scope = 'memory' ORDER BY updated_at DESC"
+    "FROM documents WHERE scope = 'memory' ORDER BY updated_at DESC, doc_id ASC"
 )
 _LINT_SELECT_V2 = (
     "SELECT doc_id, card_id, origin, project_root, title, tags, source_session, source_ref, path, "
     "updated_at, status, superseded_by, stale_after, verified_at, anchors, priority "
-    "FROM documents WHERE scope = 'memory' ORDER BY updated_at DESC"
+    "FROM documents WHERE scope = 'memory' ORDER BY updated_at DESC, doc_id ASC"
 )
 
 

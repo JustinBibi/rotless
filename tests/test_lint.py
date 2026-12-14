@@ -444,15 +444,41 @@ def test_lint_interactive_guardrails_and_four_category_triage(
     del_card = add_card(cfg, "Truly harmful tip.", tags="global", title="Delete Me Card")
     verify_card(cfg, del_card["card_id"], verdict="hurt")
 
-    # Queue order:
-    # 1. stale_and_hurt -> 'a' (archive; also removes it from low_efficacy_warnings later!)
-    # 2. stale_verify -> 'v', then 'e' (extend +90d)
-    # 3. drifted -> 'e' (editor removes drifted anchor)
-    # 4. duplicate (dup_a, dup_b) -> '1' (supersede doc_a by doc_b)
-    # 5. low_eff -> 'd', 'n' (delete cancelled -> re-prompt), 'v' (verify helped)
-    # 6. del_card -> 'd', 'y' (permanently deleted)
-    answers = iter(["a", "v", "e", "e", "1", "d", "n", "v", "d", "y"])
+    # Drive answers dynamically by active item ID so the test is immune to
+    # wall-clock second boundaries and UUID tie-break ordering in updated_at DESC.
+    # Planned actions:
+    # - stale_and_hurt -> 'a' (archive; also removes it from low_efficacy_warnings later!)
+    # - stale_verify -> 'v', then 'e' (extend +90d)
+    # - drifted -> 'e' (editor removes drifted anchor)
+    # - duplicate (dup_a, dup_b) -> supersede dup_a by dup_b ('1' or '2' depending on slot)
+    # - low_eff -> 'd', 'n' (delete cancelled -> re-prompt), 'v' (verify helped)
+    # - del_card -> 'd', 'y' (permanently deleted)
     out_lines: list[str] = []
+    pending_inputs: list[str] = []
+    current_dup_slots: dict[str, str] = {}
+
+    def _record_output(line: str) -> None:
+        out_lines.append(line)
+        if "(duplicate_candidates," in line:
+            current_dup_slots.clear()
+        elif line.startswith("  [1] ") and "[" in line:
+            current_dup_slots["1"] = line.rsplit("[", 1)[-1].rstrip("]")
+        elif line.startswith("  [2] ") and "[" in line:
+            current_dup_slots["2"] = line.rsplit("[", 1)[-1].rstrip("]")
+            if dup_a["card_id"] in current_dup_slots.get("1", ""):
+                pending_inputs.append("1")
+            elif dup_a["card_id"] in current_dup_slots.get("2", ""):
+                pending_inputs.append("2")
+        elif stale_and_hurt["card_id"] in line and "(stale)" in line:
+            pending_inputs.append("a")
+        elif stale_verify["card_id"] in line and "(stale)" in line:
+            pending_inputs.extend(["v", "e"])
+        elif drifted["card_id"] in line and "(drifted_anchors)" in line:
+            pending_inputs.append("e")
+        elif low_eff["card_id"] in line and "(low_efficacy)" in line:
+            pending_inputs.extend(["d", "n", "v"])
+        elif del_card["card_id"] in line and "(low_efficacy)" in line:
+            pending_inputs.extend(["d", "y"])
 
     def _fake_editor(text: str) -> str:
         return text.replace('anchors: ["src/missing_file.py"]\n', "")
@@ -460,8 +486,8 @@ def test_lint_interactive_guardrails_and_four_category_triage(
     res = run_interactive_lint(
         cfg,
         cwd=fake_git_repo,
-        input_fn=lambda _prompt: next(answers),
-        output_fn=out_lines.append,
+        input_fn=lambda _prompt: pending_inputs.pop(0),
+        output_fn=_record_output,
         editor_fn=_fake_editor,
     )
     assert res["quit_early"] is False
@@ -638,6 +664,8 @@ def test_lint_interactive_delete_eof_kbint_edit_retry_and_branches(
     assert res_edit["counts"]["skipped"] == 0
 
     # 5. Duplicate pair branches: [2] supersede-2-by-1, [a] archive, [d] delete, and [q] quit.
+    from rotless.store import connect_rw
+
     da1 = add_card(cfg, "Dup pair one alpha.", tags="global", title="Postgres vacuum threshold tuning alpha", force=True)
     da2 = add_card(cfg, "Dup pair one beta.", tags="global", title="Postgres vacuum threshold tuning beta", force=True)
     db1 = add_card(cfg, "Dup pair two alpha.", tags="global", title="Redis eviction policy config alpha", force=True)
@@ -645,7 +673,20 @@ def test_lint_interactive_delete_eof_kbint_edit_retry_and_branches(
     dc1 = add_card(cfg, "Dup pair three alpha.", tags="global", title="Nginx keepalive timeout settings alpha", force=True)
     dc2 = add_card(cfg, "Dup pair three beta.", tags="global", title="Nginx keepalive timeout settings beta", force=True)
     dd1 = add_card(cfg, "Dup pair four alpha.", tags="global", title="Docker buildx cache mount alpha", force=True)
-    add_card(cfg, "Dup pair four beta.", tags="global", title="Docker buildx cache mount beta", force=True)
+    dd2 = add_card(cfg, "Dup pair four beta.", tags="global", title="Docker buildx cache mount beta", force=True)
+
+    # Pin deterministic updated_at timestamps so pair order (da -> db -> dc -> dd) is immune to clock ticks.
+    rw = connect_rw(cfg.db_path)
+    for ts, pair in (
+        ("2026-01-04T00:00:00Z", (da1, da2)),
+        ("2026-01-03T00:00:00Z", (db1, db2)),
+        ("2026-01-02T00:00:00Z", (dc1, dc2)),
+        ("2026-01-01T00:00:00Z", (dd1, dd2)),
+    ):
+        for card in pair:
+            rw.execute("UPDATE documents SET updated_at = ? WHERE card_id = ?", (ts, card["card_id"]))
+    rw.commit()
+    rw.close()
 
     # Pair 1: [2] supersede doc_b by doc_a; Pair 2: [a] -> [1] archive; Pair 3: [d] -> [2] -> [y] delete; Pair 4: [q] quit.
     dup_ans = iter(["2", "a", "1", "d", "2", "y", "q"])
