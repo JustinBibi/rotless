@@ -438,3 +438,89 @@ def test_doctor_agent_integrations_never_mutated_by_fix(
     fix_doctor_issues(cfg, apply=True, home=agent_home)
     assert cfg.db_path.is_symlink()
     assert real_outside.read_bytes() == b"keep-me"
+
+
+def test_doctor_validates_on_demand_rerank_in_fts_and_hybrid_modes(
+    rotless_home: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rotless.config import load_config
+
+    agent_home = tmp_path / "agent_home"
+    agent_home.mkdir(mode=0o700)
+    monkeypatch.setenv("HOME", str(agent_home))
+    cfg_path = rotless_home / "config.toml"
+
+    # 1. FTS mode with on-demand rerank (enabled=false, base_url set), missing model + unset api_key_env -> warn.
+    monkeypatch.delenv("DOC_RERANK_KEY", raising=False)
+    cfg_path.write_text(
+        """
+config_version = 1
+
+[retrieval]
+mode = "fts"
+
+[retrieval.rerank]
+enabled = false
+base_url = "https://api.jina.ai/v1/rerank"
+model = ""
+api_key_env = "DOC_RERANK_KEY"
+""",
+        encoding="utf-8",
+    )
+    os.chmod(cfg_path, 0o600)
+    rep_warn = run_doctor(load_config(rotless_home, quiet=True), home=agent_home)
+    ret_warn = next(c for c in rep_warn["checks"] if c["id"] == "retrieval")
+    assert ret_warn["status"] == "warn"
+    assert "model is empty" in ret_warn["summary"]
+    assert "DOC_RERANK_KEY" in ret_warn["summary"]
+
+    # 2. FTS mode with valid on-demand rerank -> pass with on-demand note.
+    monkeypatch.setenv("DOC_RERANK_KEY", "secret-rk")
+    cfg_path.write_text(
+        """
+config_version = 1
+
+[retrieval]
+mode = "fts"
+
+[retrieval.rerank]
+enabled = false
+base_url = "https://api.jina.ai/v1/rerank"
+model = "jina-reranker-v2"
+api_key_env = "DOC_RERANK_KEY"
+""",
+        encoding="utf-8",
+    )
+    os.chmod(cfg_path, 0o600)
+    rep_ok = run_doctor(load_config(rotless_home, quiet=True), home=agent_home)
+    ret_ok = next(c for c in rep_ok["checks"] if c["id"] == "retrieval")
+    assert ret_ok["status"] == "pass"
+    assert "on-demand rerank configured" in ret_ok["summary"]
+    assert ret_ok["details"]["rerank_configured"] is True
+
+    # 3. Hybrid mode with on-demand rerank (enabled=false, invalid scheme) -> warn.
+    cfg_path.write_text(
+        """
+config_version = 1
+
+[retrieval]
+mode = "hybrid"
+
+[retrieval.embedding]
+base_url = "http://127.0.0.1:11434/v1"
+model = "nomic-embed-text"
+
+[retrieval.rerank]
+enabled = false
+base_url = "ftp://bad.example/rerank"
+model = "mock-rk"
+""",
+        encoding="utf-8",
+    )
+    os.chmod(cfg_path, 0o600)
+    rep_hyb = run_doctor(load_config(rotless_home, quiet=True), home=agent_home)
+    ret_hyb = next(c for c in rep_hyb["checks"] if c["id"] == "retrieval")
+    assert ret_hyb["status"] == "warn"
+    assert "Invalid [retrieval.rerank].base_url" in ret_hyb["summary"]

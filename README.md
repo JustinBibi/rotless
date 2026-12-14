@@ -123,9 +123,9 @@ See [benchmarks/README.md](benchmarks/README.md) for metric definitions and hone
 - `rotless init [--dry-run] [--uninstall] [-y]` — Initialize local config, install or refresh Tier 1 agent hooks/skills, and run Day-0 session discovery.
 - `rotless review [--days 14] [--source <agent>] [--project [path]] [--mark <hash> --action ...] [--json]` — 30-second Top-5 memory inbox with smart supersede suggestions and non-interactive agent mark closure.
 - `rotless add "<content>" --tags ... [--aliases ...] [--priority pinned|high|normal|low] [--anchors "path[::sym]"] [--from-candidate <hash>] [--local] [--verified]` (alias `create`) — Create a card with duplicate detection and instant SQLite indexing.
-- `rotless search "[query]" [--scope memory|session|reference|all] [--collection NAME] [--tags ...] [--type ...] [--status ...] [--origin local|project|global] [--since 7d] [--all-chunks] [--no-hybrid]` — Local FTS5 BM25 + alias + CJK search (with optional opt-in stdlib hybrid RRF + rerank and silent offline FTS5 fallback), collapsed per doc by default, SQL-filtered, and anti-rot demotion.
+- `rotless search "[query]" [--scope memory|session|reference|all] [--collection NAME] [--tags ...] [--type ...] [--status ...] [--origin local|project|global] [--since 7d] [--all-chunks] [--no-hybrid] [--rerank | --no-rerank]` — Local FTS5 BM25 + alias + CJK search (with optional opt-in stdlib hybrid RRF and orthogonal per-query rerank across `fts`, `fts+rerank`, `hybrid`, and `hybrid+rerank` with graceful offline fallback), collapsed per doc by default, SQL-filtered, and anti-rot demotion.
 - `rotless handoff {list|search|show}` — Read-only cross-agent session browser and hybrid summary renderer.
-- `rotless status` (alias `stats`) — Single-screen overview of memories, sessions, trusted repos, lint health, and agents.
+- `rotless status` (alias `stats`) — Single-screen overview of memories, sessions, reference collections, hybrid embedding coverage, trusted repos, lint health, and agents.
 
 ### Hygiene & Trust
 - `rotless lint [--local] [--fix] [--apply] [--format text|json|github] [--json]` — Audit stale cards, drifted code anchors, leaked secrets, project workstation paths, broken `superseded_by` links, invisible Unicode, excessive `pinned` cards, and file permissions (exits `1` when unhealthy).
@@ -143,7 +143,7 @@ See [benchmarks/README.md](benchmarks/README.md) for metric definitions and hone
 - `rotless mcp [--read-only] [--cwd PATH] [--print-config]` — Zero-dependency stdio JSON-RPC 2.0 MCP server (5 read-only tools + 3 guarded write tools; `--print-config` outputs `mcpServers` JSON).
 - `rotless import <file> [--split-level 2|3] [--local | --global] [--apply]` — Split static `CLAUDE.md`/`AGENTS.md`/`.cursorrules`/`.mdc` files into structured cards (dry-run by default, loop-immune against export markers).
 - `rotless export [--format agents-md|claude-md|markdown] [-o PATH] [--verified-only] [--include-global] [--max-chars N]` — Compile active safe cards into fenced `<!-- rotless:begin -->...<!-- rotless:end -->` Markdown (`stdout` by default; preserves surrounding hand-written text on `-o`).
-- `rotless sync [--scope memory|session|reference|all] [--collection NAME] [--no-embed] [--dry-run] [--force]` — Explicit incremental or full index rebuild (plus optional incremental chunk embedding when `[retrieval].mode = "hybrid"`).
+- `rotless sync [--scope memory|session|reference|all] [--collection NAME] [--no-embed] [--dry-run] [--force]` — Explicit incremental or full index rebuild (plus resilient per-batch checkpointed chunk embedding with bounded `429`/`5xx` retries and TPM pacing when `[retrieval].mode = "hybrid"`).
 
 ---
 

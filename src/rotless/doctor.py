@@ -595,6 +595,22 @@ def _check_collections(cfg: RotlessConfig) -> dict[str, Any]:
     )
 
 
+def _validate_rerank_warnings(ret: Any) -> list[str]:
+    """Validate [retrieval.rerank] whenever enabled or base_url is configured (including on-demand --rerank)."""
+    rk = ret.rerank
+    if not (rk.enabled or rk.base_url.strip()):
+        return []
+    rk_warnings: list[str] = []
+    parsed_rk = urllib.parse.urlparse(rk.base_url.strip())
+    if parsed_rk.scheme.lower() not in ("http", "https") or not parsed_rk.netloc:
+        rk_warnings.append(f"Invalid [retrieval.rerank].base_url: '{rk.base_url}'.")
+    if not rk.model.strip():
+        rk_warnings.append("[retrieval.rerank].model is empty.")
+    if rk.api_key_env and not os.environ.get(rk.api_key_env, "").strip():
+        rk_warnings.append(f"Rerank API key env var '{rk.api_key_env}' is not set.")
+    return rk_warnings
+
+
 def _check_retrieval(cfg: RotlessConfig, sqlite_check: dict[str, Any]) -> dict[str, Any]:
     ret = cfg.retrieval
     has_forbidden_key = ret.has_forbidden_api_key
@@ -617,14 +633,34 @@ def _check_retrieval(cfg: RotlessConfig, sqlite_check: dict[str, Any]) -> dict[s
             remediation="Remove raw 'api_key' from config.toml and use 'api_key_env' instead.",
         )
 
+    rerank_warnings = _validate_rerank_warnings(ret)
+    rerank_configured = bool(ret.rerank.enabled or ret.rerank.base_url.strip())
+
     if ret.mode != "hybrid":
-        if raw_warnings:
+        warnings = [*raw_warnings, *rerank_warnings]
+        details: dict[str, Any] = {
+            "mode": "fts",
+            "rerank_enabled": ret.rerank.enabled,
+            "rerank_configured": rerank_configured,
+        }
+        if ret.rerank.model.strip():
+            details["rerank_model"] = ret.rerank.model.strip()
+        if warnings:
+            details["warnings"] = warnings
             return _make_check(
                 "retrieval",
                 "warn",
-                "; ".join(raw_warnings),
-                details={"mode": ret.mode, "warnings": raw_warnings},
-                remediation="Fix [retrieval] settings in config.toml.",
+                "; ".join(warnings),
+                details=details,
+                remediation="Fix [retrieval] settings and api_key_env environment variables in config.toml.",
+            )
+        if rerank_configured:
+            rk_state = "rerank enabled" if ret.rerank.enabled else "on-demand rerank configured"
+            return _make_check(
+                "retrieval",
+                "pass",
+                f"Offline FTS5 mode ({rk_state}: model={ret.rerank.model}).",
+                details=details,
             )
         return _make_check(
             "retrieval",
@@ -633,20 +669,13 @@ def _check_retrieval(cfg: RotlessConfig, sqlite_check: dict[str, Any]) -> dict[s
             details={"mode": "fts"},
         )
 
-    warnings = list(raw_warnings)
+    warnings = [*raw_warnings, *rerank_warnings]
     emb = ret.embedding
     parsed_emb = urllib.parse.urlparse(emb.base_url.strip())
     if parsed_emb.scheme.lower() not in ("http", "https") or not parsed_emb.netloc:
         warnings.append(f"Invalid [retrieval.embedding].base_url: '{emb.base_url}'.")
     if emb.api_key_env and not os.environ.get(emb.api_key_env, "").strip():
         warnings.append(f"Embedding API key env var '{emb.api_key_env}' is not set.")
-
-    if ret.rerank.enabled:
-        parsed_rk = urllib.parse.urlparse(ret.rerank.base_url.strip())
-        if parsed_rk.scheme.lower() not in ("http", "https") or not parsed_rk.netloc:
-            warnings.append(f"Invalid [retrieval.rerank].base_url: '{ret.rerank.base_url}'.")
-        if ret.rerank.api_key_env and not os.environ.get(ret.rerank.api_key_env, "").strip():
-            warnings.append(f"Rerank API key env var '{ret.rerank.api_key_env}' is not set.")
 
     embedded, eligible = 0, 0
     if not sqlite_check["details"].get("missing") and not sqlite_check["details"].get("corrupt") and not sqlite_check["details"].get("symlink"):
@@ -666,6 +695,7 @@ def _check_retrieval(cfg: RotlessConfig, sqlite_check: dict[str, Any]) -> dict[s
         "embedded_chunks": embedded,
         "eligible_chunks": eligible,
         "rerank_enabled": ret.rerank.enabled,
+        "rerank_configured": rerank_configured,
         "warnings": warnings,
     }
     if warnings:

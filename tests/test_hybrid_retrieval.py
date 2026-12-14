@@ -7,6 +7,8 @@ import json
 import os
 import sqlite3
 import threading
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -14,8 +16,9 @@ from typing import Any
 import pytest
 
 import rotless.embedder as embedder_mod
+import rotless.sync as sync_mod
 from rotless.cli import main
-from rotless.config import EmbeddingConfig, RerankConfig, RotlessConfig, load_config
+from rotless.config import EmbeddingConfig, RerankConfig, RotlessConfig, find_unknown_config_keys, load_config, parse_retrieval_config
 from rotless.doctor import run_doctor
 from rotless.embedder import RetrievalBackendError, embed_texts, rerank_documents
 from rotless.mcp_server import serve_stdio
@@ -561,3 +564,482 @@ api_key_env = "ROT_EMBED_KEY"
             assert vec_hits == []
         finally:
             conn_rw.close()
+
+
+def test_embedding_config_v051_keys_validation_and_unknown_keys() -> None:
+    raw_valid = {
+        "config_version": 1,
+        "retrieval": {
+            "mode": "hybrid",
+            "embedding": {
+                "base_url": "http://127.0.0.1:11434/v1",
+                "model": "jina-embeddings-v3",
+                "max_retries": 0,
+                "batch_delay_ms": 60000,
+                "document_task": "  retrieval.passage  ",
+                "query_task": "  retrieval.query ",
+            },
+        },
+    }
+    assert find_unknown_config_keys(raw_valid) == []
+    ret, warnings, errors = parse_retrieval_config(raw_valid)
+    assert warnings == []
+    assert errors == []
+    assert ret.embedding.max_retries == 0
+    assert ret.embedding.batch_delay_ms == 60000
+    assert ret.embedding.document_task == "retrieval.passage"
+    assert ret.embedding.query_task == "retrieval.query"
+
+    # Defaults when omitted.
+    ret_def, warn_def, err_def = parse_retrieval_config({"retrieval": {"mode": "hybrid"}})
+    assert warn_def == [] and err_def == []
+    assert ret_def.embedding.max_retries == 3
+    assert ret_def.embedding.batch_delay_ms == 0
+    assert ret_def.embedding.document_task == ""
+    assert ret_def.embedding.query_task == ""
+
+    # Out-of-range, bool, and non-string values warn and fall back to defaults.
+    raw_bad = {
+        "retrieval": {
+            "mode": "hybrid",
+            "embedding": {
+                "max_retries": 11,
+                "batch_delay_ms": -5,
+                "document_task": 123,
+                "query_task": True,
+            },
+        }
+    }
+    ret_bad, warn_bad, _ = parse_retrieval_config(raw_bad)
+    assert ret_bad.embedding.max_retries == 3
+    assert ret_bad.embedding.batch_delay_ms == 0
+    assert ret_bad.embedding.document_task == ""
+    assert ret_bad.embedding.query_task == ""
+    assert len(warn_bad) == 4
+
+    # Booleans for int fields must also warn & fall back.
+    ret_bool, warn_bool, _ = parse_retrieval_config(
+        {"retrieval": {"embedding": {"max_retries": True, "batch_delay_ms": False}}}
+    )
+    assert ret_bool.embedding.max_retries == 3
+    assert ret_bool.embedding.batch_delay_ms == 0
+    assert len(warn_bool) == 2
+
+
+class _ScriptedHttpServer:
+    """Local HTTP server returning a scripted sequence of (status, headers, body) responses."""
+
+    def __init__(self, responses: list[tuple[int, dict[str, str], dict[str, Any]]]) -> None:
+        self._responses = list(responses)
+        self.requests: list[tuple[str, dict[str, Any]]] = []
+        parent = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length") or 0)
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                parent.requests.append((self.path, payload))
+                if parent._responses:
+                    status, hdrs, body = parent._responses.pop(0)
+                else:
+                    status, hdrs, body = 500, {}, {"error": "exhausted"}
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                for k, v in hdrs.items():
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(raw)
+
+        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.port = self._httpd.server_address[1]
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/v1"
+
+    def __enter__(self) -> _ScriptedHttpServer:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self._httpd.shutdown()
+        self._httpd.server_close()
+
+
+def test_embedder_bounded_retry_retry_after_and_task_payload() -> None:
+    ok_emb = {"data": [{"index": 0, "embedding": [1.0, 0.0]}]}
+
+    # 1. HTTP 429 with numeric Retry-After -> waits exact value, invokes on_retry, succeeds, sends task.
+    with _ScriptedHttpServer(
+        [
+            (429, {"Retry-After": "2.5"}, {"error": "rate_limited"}),
+            (200, {}, ok_emb),
+        ]
+    ) as srv:
+        sleeps: list[float] = []
+        retries: list[tuple[int, int, float, str]] = []
+        emb_cfg = EmbeddingConfig(base_url=srv.base_url, model="jina-v3")
+        vecs = embed_texts(
+            emb_cfg,
+            ["hello"],
+            task="retrieval.passage",
+            max_retries=3,
+            on_retry=lambda a, m, w, r: retries.append((a, m, w, r)),
+            sleep_fn=sleeps.append,
+        )
+        assert len(vecs) == 1
+        assert sleeps == [2.5]
+        assert retries == [(1, 3, 2.5, "HTTP 429")]
+        assert srv.requests[0][1]["task"] == "retrieval.passage"
+
+    # 2. HTTP 429 with HTTP-Date Retry-After (~10s ahead) -> parses delta seconds and succeeds.
+    future_date = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=10), usegmt=True)
+    with _ScriptedHttpServer(
+        [
+            (429, {"Retry-After": future_date}, {"error": "rate_limited"}),
+            (200, {}, ok_emb),
+        ]
+    ) as srv:
+        sleeps = []
+        emb_cfg = EmbeddingConfig(base_url=srv.base_url, model="mock")
+        vecs = embed_texts(emb_cfg, ["hello"], max_retries=2, sleep_fn=sleeps.append)
+        assert len(vecs) == 1
+        assert len(sleeps) == 1
+        assert 5.0 <= sleeps[0] <= 15.0
+        # Empty task must be omitted from JSON payload.
+        assert "task" not in srv.requests[0][1]
+
+    # 3. HTTP 429 with Retry-After > 60s -> fast-fail immediately without sleeping or retrying.
+    with _ScriptedHttpServer([(429, {"Retry-After": "3600"}, {"error": "quota"})]) as srv:
+        sleeps = []
+        emb_cfg = EmbeddingConfig(base_url=srv.base_url, model="mock")
+        with pytest.raises(RetrievalBackendError, match="exceeds 60s cap"):
+            embed_texts(emb_cfg, ["hello"], max_retries=3, sleep_fn=sleeps.append)
+        assert sleeps == []
+        assert len(srv.requests) == 1
+
+    # 4. HTTP 503 recovery with exponential backoff (no Retry-After header).
+    with _ScriptedHttpServer(
+        [
+            (503, {}, {"error": "unavailable"}),
+            (502, {}, {"error": "bad gateway"}),
+            (200, {}, ok_emb),
+        ]
+    ) as srv:
+        sleeps = []
+        emb_cfg = EmbeddingConfig(base_url=srv.base_url, model="mock")
+        vecs = embed_texts(emb_cfg, ["hello"], max_retries=3, sleep_fn=sleeps.append)
+        assert len(vecs) == 1
+        assert len(sleeps) == 2
+        assert 1.0 <= sleeps[0] <= 1.5
+        assert 2.0 <= sleeps[1] <= 2.5
+
+    # 5. HTTP 401 is non-retryable -> fails immediately with 0 retries.
+    with _ScriptedHttpServer([(401, {}, {"error": "unauthorized"})]) as srv:
+        sleeps = []
+        emb_cfg = EmbeddingConfig(base_url=srv.base_url, model="mock")
+        with pytest.raises(RetrievalBackendError, match="HTTP 401"):
+            embed_texts(emb_cfg, ["hello"], max_retries=3, sleep_fn=sleeps.append)
+        assert sleeps == []
+        assert len(srv.requests) == 1
+
+    # 6. Query-time embed_texts (default max_retries=0) and rerank_documents are strictly 0-retry fail-fast.
+    with _ScriptedHttpServer(
+        [
+            (429, {"Retry-After": "1"}, {"error": "rate_limited"}),
+            (503, {}, {"error": "rerank unavailable"}),
+        ]
+    ) as srv:
+        emb_cfg = EmbeddingConfig(base_url=srv.base_url, model="mock")
+        with pytest.raises(RetrievalBackendError, match="HTTP 429"):
+            embed_texts(emb_cfg, ["query"])
+        rk_cfg = RerankConfig(enabled=True, base_url=f"{srv.base_url}/rerank", model="mock-rk")
+        with pytest.raises(RetrievalBackendError, match="HTTP 503"):
+            rerank_documents(rk_cfg, "query", ["doc1", "doc2"])
+        assert len(srv.requests) == 2
+
+
+def test_sync_per_batch_checkpoint_resume_pacing_and_interrupt(
+    rotless_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    ok_batch = lambda n: {"data": [{"index": i, "embedding": [1.0, 0.0, 0.0, 0.0]} for i in range(n)]}  # noqa: E731
+
+    # 5 unique cards with batch_size=2 -> 3 batches (2, 2, 1).
+    # First sync: batch 1 succeeds, batch 2 fails with 503 -> checkpoint preserves batch 1 (2 chunks).
+    with _ScriptedHttpServer(
+        [
+            (200, {}, ok_batch(2)),
+            (503, {}, {"error": "transient"}),
+            # Second sync resumes the remaining 3 chunks in 2 batches (2, 1):
+            (200, {}, ok_batch(2)),
+            (200, {}, ok_batch(1)),
+        ]
+    ) as srv:
+        _write_config(
+            rotless_home / "config.toml",
+            f"""
+config_version = 1
+
+[retrieval]
+mode = "hybrid"
+scopes = ["memory"]
+
+[retrieval.embedding]
+base_url = "{srv.base_url}"
+model = "mock-embed"
+batch_size = 2
+max_retries = 0
+batch_delay_ms = 250
+document_task = "retrieval.passage"
+query_task = "retrieval.query"
+""",
+        )
+        cfg = load_config(rotless_home)
+        for i in range(5):
+            add_card(cfg, f"Unique checkpoint test body number {i}.", tags="global", title=f"CP Card {i}", force=True)
+
+        # Plain-text CLI sync: fails gracefully on batch 2/3, exits 0, prints Embedding summary & batch progress.
+        sleeps: list[float] = []
+        monkeypatch.setattr(sync_mod.time, "sleep", sleeps.append)
+        rc = main(["--home", str(rotless_home), "sync", "--scope", "memory"])
+        assert rc == 0
+        captured = capsys.readouterr()
+        assert "Embedding: embedded=2, reused=0, remaining=3 (batches=1/3)" in captured.out
+        assert "Embedding batch 1/3 (2/5 chunks checkpointed)" in captured.err
+        assert "embedding paused after 2/5 chunks (3 remaining" in captured.err
+        # batch_delay_ms=250 slept once after batch 1 before attempting batch 2.
+        assert sleeps == [0.25]
+        # Verify document_task was sent on sync.
+        assert srv.requests[0][1]["task"] == "retrieval.passage"
+
+        # Verify batch 1 (2 chunks) is already persisted in SQLite.
+        ro = connect_ro(cfg.db_path)
+        assert ro is not None
+        assert int(ro.execute("SELECT COUNT(*) FROM chunk_embeddings").fetchone()[0]) == 2
+        ro.close()
+
+        # Resume with --json: only remaining 3 chunks (2 batches) are sent; no stderr progress in --json mode.
+        sleeps.clear()
+        rc2 = main(["--home", str(rotless_home), "sync", "--scope", "memory", "--json"])
+        assert rc2 == 0
+        cap2 = capsys.readouterr()
+        assert "Embedding batch" not in cap2.err
+        res2 = json.loads(cap2.out)
+        assert res2["embedding"] == {
+            "reused": 0,
+            "embedded": 3,
+            "remaining": 0,
+            "batches_completed": 2,
+            "batches_total": 2,
+            "skipped_error": False,
+        }
+        # 2 batches -> 1 inter-batch sleep (not after final batch).
+        assert sleeps == [0.25]
+
+        ro2 = connect_ro(cfg.db_path)
+        assert ro2 is not None
+        assert int(ro2.execute("SELECT COUNT(*) FROM chunk_embeddings").fetchone()[0]) == 5
+        ro2.close()
+
+        # Test KeyboardInterrupt during batch 2/2 after adding 3 new cards -> exits 130 with batch 1 checkpointed.
+        for i in range(5, 8):
+            add_card(cfg, f"Interrupt checkpoint card number {i}.", tags="global", title=f"INT Card {i}", force=True)
+
+        call_count = 0
+
+        def _interrupt_on_second(emb_cfg, texts, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(sync_mod, "embed_texts", _interrupt_on_second)
+        rc_int = main(["--home", str(rotless_home), "sync", "--scope", "memory"])
+        assert rc_int == 130
+        err_int = capsys.readouterr().err
+        assert "embedding interrupted after 2/3 chunks (1 remaining; checkpoint saved" in err_int
+        ro3 = connect_ro(cfg.db_path)
+        assert ro3 is not None
+        # 5 previous + 2 from batch 1 before interrupt = 7 committed!
+        assert int(ro3.execute("SELECT COUNT(*) FROM chunk_embeddings").fetchone()[0]) == 7
+        ro3.close()
+
+
+def test_orthogonal_rerank_override_modes_validation_and_status(
+    rotless_home: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Seed a reference collection as well to verify status reference + embedding coverage.
+    ref_dir = tmp_path / "docs_col"
+    ref_dir.mkdir()
+    (ref_dir / "guide.md").write_text("# SQLite Guide\n\nWAL lock tuning reference.\n", encoding="utf-8")
+
+    with _MockRetrievalServer() as srv:
+        monkeypatch.setenv("ROT_RK_KEY", "rerank-secret")
+        # 1. Start in pure FTS mode with unconfigured rerank -> explicit --rerank fails fast (exit 2).
+        _write_config(
+            rotless_home / "config.toml",
+            """
+config_version = 1
+
+[retrieval]
+mode = "fts"
+""",
+        )
+        cfg_plain = load_config(rotless_home)
+        add_card(cfg_plain, "alpha_shared_term doc A standard notes.", tags="global", title="Alpha A", force=True)
+        add_card(cfg_plain, "alpha_shared_term doc B notes.", tags="global", title="Alpha B", force=True)
+        add_card(
+            cfg_plain,
+            "alpha_shared_term prefer_rerank_winner doc C promoted by rerank.",
+            tags="global",
+            title="Alpha Winner",
+            force=True,
+        )
+
+        # Mutual exclusion: --rerank + --no-rerank -> argparse exit 2.
+        with pytest.raises(SystemExit) as exc_info:
+            main(["--home", str(rotless_home), "search", "alpha_shared_term", "--rerank", "--no-rerank"])
+        assert exc_info.value.code == 2
+        capsys.readouterr()
+
+        # Unconfigured explicit --rerank -> exit 2.
+        assert main(["--home", str(rotless_home), "search", "alpha_shared_term", "--rerank", "--no-sync"]) == 2
+        assert "not configured" in capsys.readouterr().err
+
+        # 2. Configure on-demand rerank in FTS mode (enabled=false, base_url + model set).
+        _write_config(
+            rotless_home / "config.toml",
+            f"""
+config_version = 1
+
+[collections.docs]
+path = "{ref_dir}"
+
+[retrieval]
+mode = "fts"
+
+[retrieval.rerank]
+enabled = false
+base_url = "{srv.base_url}/rerank"
+model = "mock-rerank"
+api_key_env = "ROT_RK_KEY"
+top_n = 10
+""",
+        )
+
+        # Filter-only empty query with explicit --rerank -> exit 2.
+        assert main(["--home", str(rotless_home), "search", "--tags", "global", "--rerank", "--no-sync"]) == 2
+        assert "non-empty search query" in capsys.readouterr().err
+
+        # Mode 1: pure fts (0 rerank calls).
+        assert main(["--home", str(rotless_home), "search", "alpha_shared_term", "--scope", "memory", "--no-sync", "--json"]) == 0
+        fts_res = json.loads(capsys.readouterr().out)
+        assert fts_res["retrieval_mode"] == "fts"
+        assert len(srv.rerank_calls) == 0
+
+        # Mode 2: fts+rerank via --rerank with limit=1 (must fetch max(1, top_n=10) candidates before rerank!).
+        assert main(["--home", str(rotless_home), "search", "alpha_shared_term", "--scope", "memory", "-l", "1", "--rerank", "--no-sync", "--json"]) == 0
+        fts_rk = json.loads(capsys.readouterr().out)
+        assert fts_rk["retrieval_mode"] == "fts+rerank"
+        assert fts_rk["total"] == 1
+        assert fts_rk["results"][0]["title"] == "Alpha Winner"
+        assert fts_rk["results"][0]["match_type"] == "fts+rerank"
+        assert len(srv.rerank_calls) == 1
+        assert len(srv.rerank_calls[0]["documents"]) == 3
+
+        # Runtime rerank error degrades cleanly to fts with stderr warning in plain-text CLI output.
+        srv.fail_rerank = True
+        assert main(["--home", str(rotless_home), "search", "alpha_shared_term", "--scope", "memory", "--rerank", "--no-sync"]) == 0
+        cap_deg = capsys.readouterr()
+        assert "retrieval fallback (fts): rerank fallback" in cap_deg.err
+        assert "Found 3 result(s)" in cap_deg.out
+        srv.fail_rerank = False
+
+        # 3. Hybrid mode with rerank.enabled=true + query_task:
+        _write_config(
+            rotless_home / "config.toml",
+            f"""
+config_version = 1
+
+[collections.docs]
+path = "{ref_dir}"
+
+[retrieval]
+mode = "hybrid"
+scopes = ["memory", "reference"]
+
+[retrieval.embedding]
+base_url = "{srv.base_url}"
+model = "mock-embed"
+api_key_env = "ROT_RK_KEY"
+document_task = "retrieval.passage"
+query_task = "retrieval.query"
+
+[retrieval.rerank]
+enabled = true
+base_url = "{srv.base_url}/rerank"
+model = "mock-rerank"
+api_key_env = "ROT_RK_KEY"
+top_n = 10
+""",
+        )
+        # Before syncing embeddings, hybrid degrades to FTS5, while rerank still runs -> fts+rerank!
+        assert main(["--home", str(rotless_home), "search", "alpha_shared_term", "--scope", "memory", "--no-sync", "--json"]) == 0
+        hyb_deg_rk = json.loads(capsys.readouterr().out)
+        assert hyb_deg_rk["retrieval_mode"] == "fts+rerank"
+        assert "no matching embeddings" in hyb_deg_rk["fallback_reason"]
+        assert hyb_deg_rk["results"][0]["title"] == "Alpha Winner"
+        assert srv.embed_calls[-1]["task"] == "retrieval.query"
+
+        # If rerank also fails when hybrid degraded -> fts with combined fallback_reason.
+        srv.fail_rerank = True
+        assert main(["--home", str(rotless_home), "search", "alpha_shared_term", "--scope", "memory", "--no-sync", "--json"]) == 0
+        hyb_deg_both = json.loads(capsys.readouterr().out)
+        assert hyb_deg_both["retrieval_mode"] == "fts"
+        assert "no matching embeddings" in hyb_deg_both["fallback_reason"]
+        assert "rerank fallback" in hyb_deg_both["fallback_reason"]
+        srv.fail_rerank = False
+
+        # Sync memory + reference with embeddings.
+        assert main(["--home", str(rotless_home), "sync", "--scope", "all", "--json"]) == 0
+        capsys.readouterr()
+
+        # Mode 3: hybrid with --no-rerank skips rerank endpoint even though rerank.enabled=true.
+        rk_before = len(srv.rerank_calls)
+        assert main(["--home", str(rotless_home), "search", "alpha_shared_term", "--scope", "memory", "--no-rerank", "--no-sync", "--json"]) == 0
+        hyb_no_rk = json.loads(capsys.readouterr().out)
+        assert hyb_no_rk["retrieval_mode"] == "hybrid"
+        assert len(srv.rerank_calls) == rk_before
+
+        # Mode 4: hybrid+rerank (default when enabled=true).
+        assert main(["--home", str(rotless_home), "search", "alpha_shared_term", "--scope", "memory", "--no-sync", "--json"]) == 0
+        hyb_rk = json.loads(capsys.readouterr().out)
+        assert hyb_rk["retrieval_mode"] == "hybrid+rerank"
+        assert hyb_rk["results"][0]["title"] == "Alpha Winner"
+        assert hyb_rk["results"][0]["match_type"] == "hybrid+rerank"
+
+        # Verify status (--json and plain-text) includes reference count/last_sync and embedding coverage.
+        assert main(["--home", str(rotless_home), "status", "--json"]) == 0
+        st_json = json.loads(capsys.readouterr().out)
+        assert st_json["counts"]["reference"] == 1
+        assert st_json["last_sync"]["reference"] != "never"
+        assert st_json["embedding"]["model"] == "mock-embed"
+        assert st_json["embedding"]["embedded_chunks"] == st_json["embedding"]["eligible_chunks"]
+        assert st_json["embedding"]["embedded_chunks"] >= 4
+
+        assert main(["--home", str(rotless_home), "status"]) == 0
+        st_txt = capsys.readouterr().out
+        assert "reference: 1" in st_txt
+        assert "embedding:" in st_txt
+        assert "model=mock-embed" in st_txt

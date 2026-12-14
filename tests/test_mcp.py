@@ -399,6 +399,7 @@ def test_mcp_strict_argument_validation_and_additional_properties(
         # Non-bool values for booleans (must never coerce "false" -> True).
         ("rotless_warmup", {"git_diff": "false"}),
         ("rotless_search", {"query": "ValTarget", "expand": "false"}),
+        ("rotless_search", {"query": "ValTarget", "rerank": "true"}),
         ("rotless_handoff_show", {"session_id": "claude-sess-001", "include_tools": "false"}),
         ("rotless_add", {"content": "x", "local": "false", "cwd": str(fake_git_repo)}),
         ("rotless_add", {"content": "x", "verified": "false"}),
@@ -680,3 +681,128 @@ def test_build_mcp_config_home_flag(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     args_py = cfg_py_home["mcpServers"]["rotless"]["args"]
     assert args_py == ["-m", "rotless", "--home", str(custom_home), "mcp"]
     assert args_py.index("--home") < args_py.index("mcp")
+
+
+def test_mcp_search_rerank_override_and_validation(
+    rotless_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from rotless.config import load_config
+
+    rerank_calls: list[dict[str, Any]] = []
+
+    class _RerankHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or 0)
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            rerank_calls.append(payload)
+            docs = payload.get("documents") or []
+            results = [
+                {"index": i, "relevance_score": 0.99 if "mcp_rerank_winner" in d else 0.2}
+                for i, d in enumerate(docs)
+            ]
+            body = json.dumps({"results": results}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _RerankHandler)
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    try:
+        # 1. Unconfigured rerank=True fails fast as MCP tool error.
+        cfg_plain = load_config(rotless_home)
+        add_card(cfg_plain, "mcp_rk_tok baseline doc one.", title="MCP Base", tags="global", force=True)
+        add_card(cfg_plain, "mcp_rk_tok mcp_rerank_winner doc two.", title="MCP Winner", tags="global", force=True)
+
+        unconf_resps, _ = _run_mcp_lines(
+            cfg_plain,
+            [
+                json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {"name": "rotless_search", "arguments": {"query": "mcp_rk_tok", "rerank": True}},
+                    }
+                ),
+            ],
+            read_only=True,
+        )
+        search_def = next(tool for tool in unconf_resps[0]["result"]["tools"] if tool["name"] == "rotless_search")
+        assert search_def["inputSchema"]["properties"]["rerank"]["type"] == "boolean"
+        assert unconf_resps[1]["result"]["isError"] is True
+        assert "not configured" in unconf_resps[1]["result"]["content"][0]["text"]
+
+        # 2. Configured on-demand rerank in FTS mode: rerank=True runs fts+rerank; rerank=False skips rerank.
+        cfg_path = rotless_home / "config.toml"
+        cfg_path.write_text(
+            f"""
+config_version = 1
+
+[retrieval]
+mode = "fts"
+
+[retrieval.rerank]
+enabled = false
+base_url = "http://127.0.0.1:{httpd.server_address[1]}/v1/rerank"
+model = "mock-rk"
+top_n = 10
+""",
+            encoding="utf-8",
+        )
+        os.chmod(cfg_path, 0o600)
+        cfg_rk = load_config(rotless_home)
+
+        resps, _ = _run_mcp_lines(
+            cfg_rk,
+            [
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 10,
+                        "method": "tools/call",
+                        "params": {"name": "rotless_search", "arguments": {"query": "mcp_rk_tok", "scope": "memory", "rerank": True}},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 11,
+                        "method": "tools/call",
+                        "params": {"name": "rotless_search", "arguments": {"query": "mcp_rk_tok", "scope": "memory", "rerank": False}},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 12,
+                        "method": "tools/call",
+                        "params": {"name": "rotless_search", "arguments": {"tags": "global", "rerank": True}},
+                    }
+                ),
+            ],
+            read_only=True,
+        )
+        assert resps[0]["result"]["isError"] is False
+        assert "[mode=fts+rerank]" in resps[0]["result"]["content"][0]["text"]
+        assert len(rerank_calls) == 1
+
+        assert resps[1]["result"]["isError"] is False
+        assert "[mode=fts+rerank]" not in resps[1]["result"]["content"][0]["text"]
+        assert len(rerank_calls) == 1
+
+        assert resps[2]["result"]["isError"] is True
+        assert "non-empty search query" in resps[2]["result"]["content"][0]["text"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        t.join(timeout=2.0)

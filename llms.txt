@@ -43,7 +43,7 @@ uv tool install --upgrade git+https://github.com/JustinBibi/rotless.git && rotle
 
 | Intent | Command | Notes |
 | :--- | :--- | :--- |
-| **Recall past pitfalls, repo rules, or collections** | `rotless search "<query>" --scope memory\|session\|reference\|all [--collection NAME] [--no-hybrid] [--type pitfall] [--origin local] [--since 7d] --json` | Multi-term queries run `AND`-first with automatic `OR` fallback (including card `aliases` at `1.5x` weight); when `[retrieval].mode = "hybrid"` is enabled, fuses FTS5 + vector similarity via RRF (or `--no-hybrid` for pure FTS5). |
+| **Recall past pitfalls, repo rules, or collections** | `rotless search "<query>" --scope memory\|session\|reference\|all [--collection NAME] [--no-hybrid] [--rerank \| --no-rerank] [--type pitfall] [--origin local] [--since 7d] --json` | Multi-term queries run `AND`-first with automatic `OR` fallback (including card `aliases` at `1.5x` weight); supports orthogonal `fts`, `fts+rerank`, `hybrid`, and `hybrid+rerank` modes with graceful offline fallback. |
 | **List memories, collections, or GC-protected sessions** | `rotless ls [--scope reference --collection NAME]` / `rotless ls --protected-sessions [--include-archived] --json` | `--protected-sessions` scans disk directly (no SQLite staleness) so external session GC scripts never prune cited transcripts. |
 | **Filter metadata without query text** | `rotless search --tags "sqlite,python" [--type rule] [--status stable] [--origin local] [--since 7d] --json` | SQL-pushed filters ordered by `updated_at DESC`. |
 | **Inspect full card or session** | `rotless show <id_or_prefix>` | Works with full `doc_id`, `card_id` UUID, or unique prefix (displays `Aliases:` when set). |
@@ -70,7 +70,7 @@ uv tool install --upgrade git+https://github.com/JustinBibi/rotless.git && rotle
 - `--version`: print installed version.
 
 ### High-Value Subcommand Flags
-- **`search`**: `[query] [-q QUERY] [--scope memory|session|reference|all] [--collection NAME] [--tags t1,t2] [--type TYPE] [--status stable|superseded|deprecated|archived] [--origin local|project|global] [--since 7d|24h|YYYY-MM-DD] [-l N] [--expand] [--all-chunks] [--no-sync] [--no-hybrid] [--raw-output] [--json]`
+- **`search`**: `[query] [-q QUERY] [--scope memory|session|reference|all] [--collection NAME] [--tags t1,t2] [--type TYPE] [--status stable|superseded|deprecated|archived] [--origin local|project|global] [--since 7d|24h|YYYY-MM-DD] [-l N] [--expand] [--all-chunks] [--no-sync] [--no-hybrid] [--rerank | --no-rerank] [--raw-output] [--json]`
 - **`ls` (alias `list`)**: `[--scope memory|session|reference|all] [--collection NAME] [--tags t1,t2] [-l N] [--protected-sessions [--include-archived]] [--json]`
 - **`add` (alias `create`)**: `<content | -> [--title T] [--tags t1,t2] [--aliases a1,a2] [--type learning|pitfall|architecture|decision] [--priority pinned|high|normal|low] [--anchors "path[::sym],..."] [--local] [--allow-redacted] [--from-candidate HASH] [--stale-after YYYY-MM-DD] [--verified] [--source-session S] [--source-ref R] [--force] [--json]`
 - **`edit`**: `<id> [--title T] [--content TEXT|-] [--tags t1,t2] [--add-tag T] [--remove-tag T] [--aliases a1,a2] [--add-alias A] [--remove-alias A] [--type TYPE] [--priority pinned|high|normal|low] [--anchors A] [--add-anchor A] [--remove-anchor A] [--stale-after DATE | --clear-stale] [--verify] [--allow-redacted] [--json]`
@@ -87,12 +87,13 @@ uv tool install --upgrade git+https://github.com/JustinBibi/rotless.git && rotle
 - **`warmup`**: `[--cwd DIR] [--budget CHARS] [--format text|claude-hook|codex-hook|agy-hook] [--git-diff | --no-git-diff] [--explain]`
 - **`handoff list|search|show`**: `[--source all|claude-code|codex|antigravity|antigravity-cli|opencode|openclaw|hermes] [-l N] [--mode auto|full|summary] [--tail N] [--range START:END] [--include-tools] [--json]`
 - **`trust` / `untrust`**: `rotless trust [path] | --list`, `rotless untrust [path]`
-- **`sync`**: `[--scope memory|session|reference|all] [--collection NAME] [--no-embed] [--dry-run] [--force] [--json]`
+- **`sync`**: `[--scope memory|session|reference|all] [--collection NAME] [--no-embed] [--dry-run] [--force] [--json]` (commits embeddings per batch as resumable SQLite checkpoints)
 
 ### Exit Codes
-- `0`: Success (or `lint` healthy).
+- `0`: Success (or `lint` healthy, or `sync` paused cleanly on transient embedding backend outage with checkpoint saved).
 - `1`: Resource not found, duplicate card warning (`add` without `--force`), `handoff search` empty, or `lint` unhealthy.
-- `2`: Invalid CLI usage, ambiguous ID prefix, or **fail-closed security block** (secret/workstation path detected in `--local`/`promote`, or expired `stale_after` in `verify` without explicit decision).
+- `2`: Invalid CLI usage (including `--rerank` when `[retrieval.rerank]` is unconfigured or query is empty), ambiguous ID prefix, or **fail-closed security block** (secret/workstation path detected in `--local`/`promote`, or expired `stale_after` in `verify` without explicit decision).
+- `130`: Interrupted via `Ctrl+C` (`KeyboardInterrupt`, preserving committed per-batch embedding checkpoints during `sync`).
 
 ---
 

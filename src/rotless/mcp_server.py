@@ -16,7 +16,7 @@ from . import __version__
 from .config import RotlessConfig
 from .fs_atomic import check_confined_path, find_git_context, sha256_text
 from .handoff import render_session_markdown, render_summary_table
-from .retrieval import search_hybrid
+from .retrieval import search_hybrid, validate_rerank_request
 from .sessions import ALL_SOURCES, dispatch_find, dispatch_list, dispatch_load
 from .store import (
     connect_ro,
@@ -85,6 +85,7 @@ _READ_TOOL_DEFS: list[dict[str, Any]] = [
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10},
                 "expand": {"type": "boolean", "default": False},
                 "no_hybrid": {"type": "boolean", "default": False, "description": "Force offline FTS5 search even when hybrid retrieval is enabled."},
+                "rerank": {"type": "boolean", "description": "Override global [retrieval.rerank].enabled for this query (true to enable, false to disable)."},
                 "cwd": {"type": "string", "description": "Working directory used for worktree preference."},
             },
             "additionalProperties": False,
@@ -452,6 +453,8 @@ def _tool_search(
     limit = _req_int(args, "limit", default=10, minimum=1, maximum=50)
     expand = _req_bool(args, "expand", default=False)
     no_hybrid = _req_bool(args, "no_hybrid", default=False)
+    rerank_override = _opt_bool(args, "rerank")
+    validate_rerank_request(cfg, query, rerank=rerank_override)
     eff_cwd = _resolve_cwd(_opt_str(args, "cwd"), default_cwd)
 
     if effective_scope != "reference":
@@ -481,12 +484,13 @@ def _tool_search(
             expand=expand,
             current_repo_key=repo_key,
             no_hybrid=no_hybrid,
+            rerank=rerank_override,
         )
         hits = search_res["hits"]
         retrieval_mode = str(search_res["retrieval_mode"])
         fallback_reason = str(search_res.get("fallback_reason") or "")
         if fallback_reason:
-            warn(f"hybrid search degraded to {retrieval_mode}: {fallback_reason}")
+            warn(f"retrieval fallback ({retrieval_mode}): {fallback_reason}")
     finally:
         conn.close()
 

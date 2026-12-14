@@ -73,12 +73,25 @@ def _fuse_rrf(
     return fused
 
 
+def validate_rerank_request(cfg: RotlessConfig, query: str, *, rerank: bool | None) -> None:
+    """Fail fast when an explicit --rerank / rerank=true request lacks a query or rerank endpoint config."""
+    if rerank is not True:
+        return
+    if not (query or "").strip():
+        raise ValueError("--rerank requires a non-empty search query.")
+    if not cfg.retrieval.rerank.base_url.strip() or not cfg.retrieval.rerank.model.strip():
+        raise ValueError(
+            "Rerank requested (--rerank / rerank=true), but [retrieval.rerank].base_url and model are not configured."
+        )
+
+
 def _apply_rerank(
     cfg: RotlessConfig,
     query: str,
     candidates: list[dict[str, Any]],
     *,
     current_repo_key: str,
+    mode_label: str = "hybrid+rerank",
 ) -> tuple[list[dict[str, Any]], bool, str]:
     top_n = max(1, cfg.retrieval.rerank.top_n)
     pool = candidates[:top_n]
@@ -98,7 +111,7 @@ def _apply_rerank(
         adj = rel_score * mult if rel_score >= 0.0 else rel_score / mult
         local_tie = 1e-6 if (current_repo_key and item.get("repo_key") == current_repo_key) else 0.0
         item["score"] = round(adj + local_tie, 6)
-        item["match_type"] = "hybrid+rerank"
+        item["match_type"] = mode_label
         reranked_pool.append(item)
 
     reranked_pool.sort(key=lambda h: float(h.get("score") or 0.0), reverse=True)
@@ -126,9 +139,13 @@ def search_hybrid(
     collapse_docs: bool = True,
     current_repo_key: str = "",
     no_hybrid: bool = False,
+    rerank: bool | None = None,
 ) -> dict[str, Any]:
-    """Run 4-stage retrieval: FTS5 candidates -> vector scan -> RRF + anti-rot -> optional rerank."""
+    """Run orthogonal retrieval across fts, fts+rerank, hybrid, and hybrid+rerank modes."""
     clean_query = (query or "").strip()
+    validate_rerank_request(cfg, clean_query, rerank=rerank)
+    effective_rerank = cfg.retrieval.rerank.enabled if rerank is None else rerank
+
     filter_kw: dict[str, Any] = {
         "card_type": card_type,
         "status": status,
@@ -150,26 +167,42 @@ def search_hybrid(
             _attach_expanded(conn, hits)
         return {"hits": hits, "retrieval_mode": "fts", "fallback_reason": ""}
 
-    def _run_fts_only(fallback_reason: str = "") -> dict[str, Any]:
+    def _run_fts_path(fallback_reason: str = "") -> dict[str, Any]:
+        pool_limit = max(limit, cfg.retrieval.rerank.top_n) if effective_rerank else limit
         hits = search_fts(
             conn,
             clean_query,
             scope=scope,
             tags=tags,
-            limit=limit,
+            limit=pool_limit,
             current_repo_key=current_repo_key,
             collapse_docs=collapse_docs,
             **filter_kw,
         )
+        mode = "fts"
+        reasons = [fallback_reason] if fallback_reason else []
+        if effective_rerank and len(hits) > 1:
+            hits, reranked_ok, rerank_reason = _apply_rerank(
+                cfg,
+                clean_query,
+                hits,
+                current_repo_key=current_repo_key,
+                mode_label="fts+rerank",
+            )
+            if reranked_ok:
+                mode = "fts+rerank"
+            elif rerank_reason:
+                reasons.append(rerank_reason)
+        final_hits = hits[:limit]
         if expand:
-            _attach_expanded(conn, hits)
-        return {"hits": hits, "retrieval_mode": "fts", "fallback_reason": fallback_reason}
+            _attach_expanded(conn, final_hits)
+        return {"hits": final_hits, "retrieval_mode": mode, "fallback_reason": "; ".join(reasons)}
 
     if no_hybrid or cfg.retrieval.mode != "hybrid":
-        return _run_fts_only()
+        return _run_fts_path()
 
     if not has_embeddings_table(conn):
-        return _run_fts_only("chunk_embeddings table missing (schema < 4)")
+        return _run_fts_path("chunk_embeddings table missing (schema < 4)")
 
     cand_limit = max(limit * 4, 40)
     fts_pool = search_fts(
@@ -184,12 +217,17 @@ def search_hybrid(
     )
 
     try:
-        q_vecs = embed_texts(cfg.retrieval.embedding, [clean_query])
+        q_vecs = embed_texts(
+            cfg.retrieval.embedding,
+            [clean_query],
+            task=cfg.retrieval.embedding.query_task,
+            max_retries=0,
+        )
     except RetrievalBackendError as exc:
-        return _run_fts_only(str(exc))
+        return _run_fts_path(str(exc))
 
     if not q_vecs:
-        return _run_fts_only("empty query embedding")
+        return _run_fts_path("empty query embedding")
 
     vec_pool = search_vector_candidates(
         conn,
@@ -210,7 +248,7 @@ def search_hybrid(
     if not vec_pool and not fts_pool:
         return {"hits": [], "retrieval_mode": "hybrid", "fallback_reason": ""}
     if not vec_pool:
-        return _run_fts_only("no matching embeddings indexed")
+        return _run_fts_path("no matching embeddings indexed")
 
     fused = _fuse_rrf(
         fts_pool,
@@ -222,17 +260,18 @@ def search_hybrid(
     )
     if collapse_docs:
         fused = collapse_by_doc(fused)
-    pool_limit = max(limit, cfg.retrieval.rerank.top_n) if cfg.retrieval.rerank.enabled else limit
+    pool_limit = max(limit, cfg.retrieval.rerank.top_n) if effective_rerank else limit
     deduped = dedupe_worktree_hits(fused, current_repo_key, pool_limit, collapse_docs=collapse_docs)
 
     retrieval_mode = "hybrid"
     fallback_reason = ""
-    if cfg.retrieval.rerank.enabled and len(deduped) > 1:
+    if effective_rerank and len(deduped) > 1:
         deduped, reranked_ok, rerank_reason = _apply_rerank(
             cfg,
             clean_query,
             deduped,
             current_repo_key=current_repo_key,
+            mode_label="hybrid+rerank",
         )
         if reranked_ok:
             retrieval_mode = "hybrid+rerank"

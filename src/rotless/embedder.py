@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import email.utils
 import ipaddress
 import json
 import math
 import os
+import random
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any
+from datetime import datetime, timezone
+from typing import Any, Callable
 
 from . import __version__
 from .config import EmbeddingConfig, RerankConfig
@@ -17,6 +21,10 @@ from .text_utils import redact_secrets
 
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024  # 16 MiB safety bound for untrusted endpoint payloads.
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_RETRYABLE_HTTP_CODES = frozenset({429, 502, 503, 504})
+_RETRY_BASE_SEC = 1.0
+_RETRY_BACKOFF_CAP_SEC = 30.0
+_MAX_RETRY_WAIT_SEC = 60.0
 
 
 class RetrievalBackendError(RuntimeError):
@@ -94,13 +102,58 @@ def _l2_normalize(vec: list[float]) -> list[float]:
     return [x / norm for x in floats]
 
 
+def _parse_retry_after(header_val: str | None) -> float | None:
+    """Parse an HTTP Retry-After header (numeric delta-seconds or HTTP-Date) into seconds."""
+    if not header_val:
+        return None
+    clean = header_val.strip()
+    if not clean:
+        return None
+    try:
+        secs = float(clean)
+    except ValueError:
+        secs = None
+    if secs is not None:
+        return secs if math.isfinite(secs) else None
+
+    try:
+        dt = email.utils.parsedate_to_datetime(clean)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    delta = (dt.astimezone(timezone.utc) - datetime.now(timezone.utc)).total_seconds()
+    return delta if math.isfinite(delta) else None
+
+
+def _compute_retry_wait(code: int, attempt: int, retry_header: str | None) -> float:
+    """Resolve wait duration from Retry-After (with hard cap) or capped exponential backoff."""
+    parsed_wait = _parse_retry_after(retry_header)
+    if parsed_wait is not None:
+        if parsed_wait > _MAX_RETRY_WAIT_SEC:
+            raise RetrievalBackendError(
+                f"HTTP {code} Retry-After ({int(round(parsed_wait))}s) exceeds "
+                f"{int(_MAX_RETRY_WAIT_SEC)}s cap; checkpoint saved, retry later."
+            )
+        return max(0.0, parsed_wait)
+    # Non-cryptographic jitter spreads concurrent retry attempts on rate-limited endpoints.
+    jitter = random.uniform(0.0, 0.5)  # noqa: S311
+    return min(_RETRY_BASE_SEC * (2**attempt) + jitter, _RETRY_BACKOFF_CAP_SEC)
+
+
 def _post_json(
     url: str,
     payload: dict[str, Any],
     *,
     timeout_sec: float,
     api_key: str,
+    max_retries: int = 0,
+    on_retry: Callable[[int, int, float, str], None] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
 ) -> dict[str, Any]:
+    eff_sleep = time.sleep if sleep_fn is None else sleep_fn
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     headers = {
         "Content-Type": "application/json",
@@ -110,21 +163,36 @@ def _post_json(
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
-    # URL scheme is validated as http/https in _validate_http_url before reaching _post_json.
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")  # noqa: S310
     # Bypass HTTP_PROXY/HTTPS_PROXY for loopback endpoints and refuse all HTTP redirects.
     handlers: list[urllib.request.BaseHandler] = [_NoRedirectHandler()]
     if is_loopback_url(url):
         handlers.append(urllib.request.ProxyHandler({}))
     opener = urllib.request.build_opener(*handlers)
-    try:
-        # URL scheme was explicitly restricted to http/https in _validate_http_url.
-        with opener.open(req, timeout=timeout_sec) as resp:  # noqa: S310
-            raw = resp.read(_MAX_RESPONSE_BYTES + 1)
-    except urllib.error.HTTPError as exc:
-        raise RetrievalBackendError(f"HTTP {exc.code} from {url}: {exc.reason}") from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise RetrievalBackendError(f"Request to {url} failed: {exc}") from exc
+
+    retries = max(0, max_retries)
+    raw = b""
+    for attempt in range(retries + 1):
+        # URL scheme is validated as http/https in _validate_http_url before reaching _post_json.
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")  # noqa: S310
+        try:
+            # URL scheme was explicitly restricted to http/https in _validate_http_url.
+            with opener.open(req, timeout=timeout_sec) as resp:  # noqa: S310
+                raw = resp.read(_MAX_RESPONSE_BYTES + 1)
+            break
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            reason = exc.reason
+            retry_hdr = exc.headers.get("Retry-After") if exc.headers is not None else None
+            exc.close()
+            if code in _RETRYABLE_HTTP_CODES and attempt < retries:
+                wait_sec = _compute_retry_wait(code, attempt, retry_hdr)
+                if on_retry is not None:
+                    on_retry(attempt + 1, retries, wait_sec, f"HTTP {code}")
+                eff_sleep(wait_sec)
+                continue
+            raise RetrievalBackendError(f"HTTP {code} from {url}: {reason}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise RetrievalBackendError(f"Request to {url} failed: {exc}") from exc
 
     if len(raw) > _MAX_RESPONSE_BYTES:
         raise RetrievalBackendError(f"Response from {url} exceeded {_MAX_RESPONSE_BYTES} bytes.")
@@ -137,7 +205,15 @@ def _post_json(
     return parsed
 
 
-def embed_texts(cfg: EmbeddingConfig, texts: list[str]) -> list[list[float]]:
+def embed_texts(
+    cfg: EmbeddingConfig,
+    texts: list[str],
+    *,
+    task: str = "",
+    max_retries: int = 0,
+    on_retry: Callable[[int, int, float, str], None] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> list[list[float]]:
     """Embed texts via an OpenAI-compatible /v1/embeddings endpoint and return L2-normalized vectors."""
     if not texts:
         return []
@@ -151,8 +227,22 @@ def embed_texts(cfg: EmbeddingConfig, texts: list[str]) -> list[list[float]]:
     }
     if cfg.dimensions > 0:
         payload["dimensions"] = cfg.dimensions
+    clean_task = (task or "").strip()
+    if clean_task:
+        payload["task"] = clean_task
 
-    resp = _post_json(url, payload, timeout_sec=cfg.timeout_sec, api_key=api_key)
+    if max_retries > 0:
+        resp = _post_json(
+            url,
+            payload,
+            timeout_sec=cfg.timeout_sec,
+            api_key=api_key,
+            max_retries=max_retries,
+            on_retry=on_retry,
+            sleep_fn=sleep_fn,
+        )
+    else:
+        resp = _post_json(url, payload, timeout_sec=cfg.timeout_sec, api_key=api_key)
     data = resp.get("data")
     if not isinstance(data, list) or len(data) != len(texts):
         raise RetrievalBackendError(
@@ -190,10 +280,12 @@ def embed_texts(cfg: EmbeddingConfig, texts: list[str]) -> list[list[float]]:
 
 
 def rerank_documents(cfg: RerankConfig, query: str, documents: list[str]) -> list[tuple[int, float]]:
-    """Call /v1/rerank endpoint and return (doc_index, relevance_score) sorted descending."""
+    """Call /v1/rerank endpoint (strictly 0-retry fail-fast) and return (doc_index, relevance_score) descending."""
     if not documents:
         return []
     url = _normalize_rerank_url(cfg.base_url)
+    if not (cfg.model or "").strip():
+        raise RetrievalBackendError("rerank model is empty.")
     api_key = _resolve_api_key(cfg.api_key_env, has_forbidden_api_key=cfg.has_forbidden_api_key)
 
     if is_loopback_url(url):

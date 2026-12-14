@@ -50,7 +50,19 @@ _KNOWN_SECTION_KEYS: dict[str, frozenset[str]] = {
     ),
 }
 _KNOWN_EMBEDDING_KEYS = frozenset(
-    {"provider", "base_url", "model", "api_key_env", "timeout_sec", "batch_size", "dimensions"}
+    {
+        "provider",
+        "base_url",
+        "model",
+        "api_key_env",
+        "timeout_sec",
+        "batch_size",
+        "dimensions",
+        "max_retries",
+        "batch_delay_ms",
+        "document_task",
+        "query_task",
+    }
 )
 _KNOWN_RERANK_KEYS = frozenset({"enabled", "base_url", "model", "api_key_env", "timeout_sec", "top_n"})
 _VALID_RETRIEVAL_MODES = frozenset({"fts", "hybrid"})
@@ -122,6 +134,10 @@ class EmbeddingConfig:
     timeout_sec: float = 10.0
     batch_size: int = 32
     dimensions: int = 0
+    max_retries: int = 3
+    batch_delay_ms: int = 0
+    document_task: str = ""
+    query_task: str = ""
     has_forbidden_api_key: bool = False
 
 
@@ -406,6 +422,26 @@ def parse_retrieval_config(raw: dict[str, Any]) -> tuple[RetrievalConfig, list[s
         timeout_sec=_as_float(e_dict.get("timeout_sec"), 10.0, minimum=0.1, maximum=300.0),
         batch_size=_as_int(e_dict.get("batch_size"), 32, minimum=1),
         dimensions=_as_int(e_dict.get("dimensions"), 0, minimum=0),
+        max_retries=_parse_bounded_int(
+            e_dict,
+            "max_retries",
+            default=3,
+            minimum=0,
+            maximum=10,
+            section="retrieval.embedding",
+            warnings=warnings,
+        ),
+        batch_delay_ms=_parse_bounded_int(
+            e_dict,
+            "batch_delay_ms",
+            default=0,
+            minimum=0,
+            maximum=60000,
+            section="retrieval.embedding",
+            warnings=warnings,
+        ),
+        document_task=_parse_optional_str(e_dict, "document_task", section="retrieval.embedding", warnings=warnings),
+        query_task=_parse_optional_str(e_dict, "query_task", section="retrieval.embedding", warnings=warnings),
         has_forbidden_api_key=emb_forbidden or top_forbidden,
     )
 
@@ -449,6 +485,41 @@ def parse_retrieval_config(raw: dict[str, Any]) -> tuple[RetrievalConfig, list[s
         has_forbidden_api_key=top_forbidden or emb_forbidden or rk_forbidden,
     )
     return ret_cfg, warnings, errors
+
+
+def _parse_bounded_int(
+    raw_dict: dict[str, Any],
+    key: str,
+    *,
+    default: int,
+    minimum: int,
+    maximum: int,
+    section: str,
+    warnings: list[str],
+) -> int:
+    if key not in raw_dict or raw_dict[key] is None:
+        return default
+    val = raw_dict[key]
+    if isinstance(val, bool) or not isinstance(val, int) or val < minimum or val > maximum:
+        warnings.append(f"[{section}].{key} must be an integer in [{minimum}, {maximum}]; defaulting to {default}.")
+        return default
+    return val
+
+
+def _parse_optional_str(
+    raw_dict: dict[str, Any],
+    key: str,
+    *,
+    section: str,
+    warnings: list[str],
+) -> str:
+    if key not in raw_dict or raw_dict[key] is None:
+        return ""
+    val = raw_dict[key]
+    if not isinstance(val, str):
+        warnings.append(f"[{section}].{key} must be a string; defaulting to ''.")
+        return ""
+    return val.strip()
 
 
 def _as_int(val: Any, default: int, minimum: int = 0) -> int:

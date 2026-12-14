@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import math
 import sqlite3
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -64,21 +66,55 @@ def _restore_cached_chunk_vectors(
     return len(restored)
 
 
+def _commit_embedding_batch(
+    cfg: RotlessConfig,
+    model: str,
+    batch_rows: list[tuple[int, str, int, bytes]],
+) -> None:
+    """Persist one embedding batch in a short SQLite transaction outside network I/O."""
+    now_iso = _now_iso()
+    rw_conn = connect_rw(cfg.db_path)
+    try:
+        rw_conn.execute("BEGIN IMMEDIATE")
+        upsert_chunk_embeddings(rw_conn, model, batch_rows, now_iso)
+        rw_conn.commit()
+    except BaseException:
+        rw_conn.rollback()
+        raise
+    finally:
+        rw_conn.close()
+
+
 def _sync_missing_embeddings(
     cfg: RotlessConfig,
     *,
     warn: Callable[[str], None] | None,
+    progress: Callable[[str], None] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
 ) -> dict[str, Any]:
+    eff_sleep = time.sleep if sleep_fn is None else sleep_fn
     emb_cfg = cfg.retrieval.embedding
     conn = connect_ro(cfg.db_path, busy_timeout_ms=1000)
     if conn is None:
-        return {"embedded": 0, "skipped_error": False}
+        return {
+            "embedded": 0,
+            "remaining": 0,
+            "batches_completed": 0,
+            "batches_total": 0,
+            "skipped_error": False,
+        }
     try:
         missing = get_chunks_needing_embedding(conn, emb_cfg.model, cfg.retrieval.scopes)
     finally:
         conn.close()
     if not missing:
-        return {"embedded": 0, "skipped_error": False}
+        return {
+            "embedded": 0,
+            "remaining": 0,
+            "batches_completed": 0,
+            "batches_total": 0,
+            "skipped_error": False,
+        }
 
     # Deduplicate by text_hash so identical chunk texts never call the embedding endpoint twice.
     by_hash: dict[str, list[int]] = {}
@@ -90,35 +126,82 @@ def _sync_missing_embeddings(
 
     unique_hashes = list(hash_to_text.keys())
     batch_size = max(1, emb_cfg.batch_size)
-    to_write: list[tuple[int, str, int, bytes]] = []
-    for idx in range(0, len(unique_hashes), batch_size):
-        batch_hashes = unique_hashes[idx : idx + batch_size]
+    total_batches = math.ceil(len(unique_hashes) / batch_size)
+    total_chunks = len(missing)
+    embedded_chunks = 0
+    batches_completed = 0
+    skipped_error = False
+
+    for batch_idx, start in enumerate(range(0, len(unique_hashes), batch_size), 1):
+        batch_hashes = unique_hashes[start : start + batch_size]
         batch_texts = [hash_to_text[h] for h in batch_hashes]
+
+        def _on_retry(
+            attempt: int,
+            max_attempts: int,
+            wait_sec: float,
+            reason: str,
+            _batch_idx: int = batch_idx,
+        ) -> None:
+            _emit_sync_warn(
+                warn,
+                f"embedding batch {_batch_idx}/{total_batches} got {reason}; "
+                f"retrying in {wait_sec:.1f}s ({attempt}/{max_attempts})...",
+            )
+
         try:
-            vectors = embed_texts(emb_cfg, batch_texts)
+            vectors = embed_texts(
+                emb_cfg,
+                batch_texts,
+                task=emb_cfg.document_task,
+                max_retries=emb_cfg.max_retries,
+                on_retry=_on_retry,
+                sleep_fn=eff_sleep,
+            )
+            batch_rows: list[tuple[int, str, int, bytes]] = []
+            for th, vec in zip(batch_hashes, vectors, strict=True):
+                blob = pack_vector(vec)
+                dims = len(vec)
+                for cid in by_hash[th]:
+                    batch_rows.append((cid, th, dims, blob))
+
+            if batch_rows:
+                _commit_embedding_batch(cfg, emb_cfg.model, batch_rows)
+                embedded_chunks += len(batch_rows)
+            batches_completed += 1
+
+            if total_batches > 1 and progress is not None:
+                progress(
+                    f"[rotless] Embedding batch {batch_idx}/{total_batches} "
+                    f"({embedded_chunks}/{total_chunks} chunks checkpointed)"
+                )
+            if batch_idx < total_batches and emb_cfg.batch_delay_ms > 0:
+                eff_sleep(emb_cfg.batch_delay_ms / 1000.0)
         except RetrievalBackendError as exc:
-            _emit_sync_warn(warn, f"embedding skipped (offline/unreachable): {exc}")
+            remaining = max(0, total_chunks - embedded_chunks)
+            _emit_sync_warn(
+                warn,
+                f"embedding paused after {embedded_chunks}/{total_chunks} chunks "
+                f"({remaining} remaining; run 'rotless sync' to resume): {exc}",
+            )
+            skipped_error = True
             break
-        for th, vec in zip(batch_hashes, vectors, strict=True):
-            blob = pack_vector(vec)
-            dims = len(vec)
-            for cid in by_hash[th]:
-                to_write.append((cid, th, dims, blob))
-
-    if to_write:
-        now_iso = _now_iso()
-        rw_conn = connect_rw(cfg.db_path)
-        try:
-            rw_conn.execute("BEGIN IMMEDIATE")
-            upsert_chunk_embeddings(rw_conn, emb_cfg.model, to_write, now_iso)
-            rw_conn.commit()
-        except Exception:
-            rw_conn.rollback()
+        except KeyboardInterrupt:
+            remaining = max(0, total_chunks - embedded_chunks)
+            _emit_sync_warn(
+                warn,
+                f"embedding interrupted after {embedded_chunks}/{total_chunks} chunks "
+                f"({remaining} remaining; checkpoint saved, run 'rotless sync' to resume).",
+            )
             raise
-        finally:
-            rw_conn.close()
 
-    return {"embedded": len(to_write), "skipped_error": len(to_write) < len(missing)}
+    return {
+        "embedded": embedded_chunks,
+        "remaining": max(0, total_chunks - embedded_chunks),
+        "batches_completed": batches_completed,
+        "batches_total": total_batches,
+        "skipped_error": skipped_error,
+    }
 
 
 def _run_sync_locked(
@@ -131,6 +214,8 @@ def _run_sync_locked(
     dry_run: bool = False,
     force: bool = False,
     warn: Callable[[str], None] | None = None,
+    progress: Callable[[str], None] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
 ) -> dict[str, Any]:
     """Execute sync while caller already holds cfg.sync_lock_path."""
     clean_col = (collection or "").strip() or None
@@ -263,10 +348,13 @@ def _run_sync_locked(
         conn.close()
 
     if want_embed:
-        emb_res = _sync_missing_embeddings(cfg, warn=warn)
+        emb_res = _sync_missing_embeddings(cfg, warn=warn, progress=progress, sleep_fn=sleep_fn)
         summary["embedding"] = {
             "reused": restored_vecs,
             "embedded": emb_res["embedded"],
+            "remaining": emb_res["remaining"],
+            "batches_completed": emb_res["batches_completed"],
+            "batches_total": emb_res["batches_total"],
             "skipped_error": emb_res["skipped_error"],
         }
     return summary
@@ -282,6 +370,8 @@ def run_sync(
     dry_run: bool = False,
     force: bool = False,
     warn: Callable[[str], None] | None = None,
+    progress: Callable[[str], None] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
     lock_held: bool = False,
 ) -> dict[str, Any]:
     """Incrementally synchronize memory vaults, sessions, and/or external reference collections."""
@@ -296,6 +386,8 @@ def run_sync(
             dry_run=dry_run,
             force=force,
             warn=warn,
+            progress=progress,
+            sleep_fn=sleep_fn,
         )
     with file_lock(cfg.sync_lock_path):
         return _run_sync_locked(
@@ -307,6 +399,8 @@ def run_sync(
             dry_run=dry_run,
             force=force,
             warn=warn,
+            progress=progress,
+            sleep_fn=sleep_fn,
         )
 
 

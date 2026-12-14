@@ -162,6 +162,10 @@ def _cmd_sync(args: argparse.Namespace) -> int:
     from .sync import run_sync
 
     cfg = load_config(args.home)
+
+    def _progress(msg: str) -> None:
+        print(msg, file=sys.stderr)
+
     try:
         res = run_sync(
             cfg,
@@ -171,10 +175,13 @@ def _cmd_sync(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
             force=args.force,
             warn=_warn,
+            progress=None if args.json else _progress,
         )
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
+    except KeyboardInterrupt:
+        return 130
     if args.json:
         import json
 
@@ -185,6 +192,12 @@ def _cmd_sync(args: argparse.Namespace) -> int:
         print(
             f"{prefix}Synced {sc}: updated={info['updated']}, skipped={info['skipped']}, "
             f"removed={info['removed']}"
+        )
+    emb = res.get("embedding")
+    if isinstance(emb, dict):
+        print(
+            f"Embedding: embedded={emb['embedded']}, reused={emb['reused']}, "
+            f"remaining={emb['remaining']} (batches={emb['batches_completed']}/{emb['batches_total']})"
         )
     return 0
 
@@ -239,7 +252,7 @@ def _cmd_search(args: argparse.Namespace) -> int:
     import time
 
     from .fs_atomic import find_git_context, sha256_text
-    from .retrieval import search_hybrid
+    from .retrieval import search_hybrid, validate_rerank_request
     from .store import connect_ro
     from .sync import maybe_auto_sync
     from .text_utils import fence_untrusted, normalize_tags, parse_since_cutoff
@@ -260,6 +273,12 @@ def _cmd_search(args: argparse.Namespace) -> int:
             "Error: provide a search query or at least one filter (--tags/--type/--status/--origin/--since/--collection)",
             file=sys.stderr,
         )
+        return 2
+
+    try:
+        validate_rerank_request(cfg, query, rerank=args.rerank_override)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
         return 2
 
     if args.since:
@@ -300,6 +319,7 @@ def _cmd_search(args: argparse.Namespace) -> int:
                 collapse_docs=not args.all_chunks,
                 current_repo_key=repo_key,
                 no_hybrid=args.no_hybrid,
+                rerank=args.rerank_override,
             )
             hits = search_res["hits"]
             retrieval_mode = str(search_res["retrieval_mode"])
@@ -322,6 +342,9 @@ def _cmd_search(args: argparse.Namespace) -> int:
             payload["fallback_reason"] = fallback_reason
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
+
+    if fallback_reason:
+        _warn(f"retrieval fallback ({retrieval_mode}): {fallback_reason}")
 
     mode_tag = f" [mode={retrieval_mode}]" if retrieval_mode != "fts" else ""
     print(f"Found {len(hits)} result(s){mode_tag} ({elapsed_ms} ms)")
@@ -993,16 +1016,26 @@ def _cmd_archive(args: argparse.Namespace) -> int:
 
 def _cmd_status(args: argparse.Namespace) -> int:
     import json
+    import sqlite3
 
     from .fs_atomic import find_git_context
     from .integrations import build_adapters
     from .lint import run_lint
-    from .store import connect_ro, get_sync_meta, is_project_trusted, list_registered_projects
+    from .store import (
+        connect_ro,
+        get_embedding_coverage,
+        get_sync_meta,
+        is_project_trusted,
+        list_registered_projects,
+    )
 
     cfg = load_config(args.home)
     db_size_mb = round(cfg.db_path.stat().st_size / (1024 * 1024), 3) if cfg.db_path.is_file() else 0.0
     counts: dict[str, int] = {"memory": 0, "session": 0}
     last_sync: dict[str, str] = {"memory": "never", "session": "never"}
+    ref_count = 0
+    ref_last_sync = "never"
+    embedded_chunks, eligible_chunks = 0, 0
     trusted_projs: list[dict[str, Any]] = []
     cur_trusted = False
     git_ctx = find_git_context()
@@ -1013,15 +1046,30 @@ def _cmd_status(args: argparse.Namespace) -> int:
             for sc in ("memory", "session"):
                 counts[sc] = int(conn.execute("SELECT COUNT(*) FROM documents WHERE scope = ?", (sc,)).fetchone()[0])
                 last_sync[sc] = get_sync_meta(conn, f"last_sync:{sc}") or "never"
+            ref_count = int(conn.execute("SELECT COUNT(*) FROM documents WHERE scope = 'reference'").fetchone()[0])
+            ref_last_sync = get_sync_meta(conn, "last_sync:reference") or "never"
+            if cfg.retrieval.mode == "hybrid":
+                try:
+                    embedded_chunks, eligible_chunks = get_embedding_coverage(
+                        conn,
+                        cfg.retrieval.embedding.model,
+                        cfg.retrieval.scopes,
+                    )
+                except sqlite3.Error:
+                    embedded_chunks, eligible_chunks = 0, 0
             trusted_projs = list_registered_projects(conn, trusted_only=True)
             if git_ctx is not None:
                 cur_trusted = is_project_trusted(conn, git_ctx[0])
         finally:
             conn.close()
 
+    if cfg.collections or ref_count > 0:
+        counts["reference"] = ref_count
+        last_sync["reference"] = ref_last_sync
+
     lint_report = run_lint(cfg)
     agents_status = {a.name: a.plan_install().status for a in build_adapters()}
-    payload = {
+    payload: dict[str, Any] = {
         "version": __version__,
         "data_dir": str(cfg.data_dir),
         "db_path": str(cfg.db_path),
@@ -1035,6 +1083,12 @@ def _cmd_status(args: argparse.Namespace) -> int:
         "lint_issues": lint_report["issue_count"],
         "agents": agents_status,
     }
+    if cfg.retrieval.mode == "hybrid":
+        payload["embedding"] = {
+            "model": cfg.retrieval.embedding.model,
+            "embedded_chunks": embedded_chunks,
+            "eligible_chunks": eligible_chunks,
+        }
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
@@ -1042,6 +1096,10 @@ def _cmd_status(args: argparse.Namespace) -> int:
     print(f"rotless v{__version__} | data={cfg.data_dir} | db={db_size_mb:.2f} MB")
     print(f"  memories : {counts['memory']} (last_sync={last_sync['memory']})")
     print(f"  sessions : {counts['session']} (last_sync={last_sync['session']})")
+    if "reference" in counts:
+        print(f"  reference: {counts['reference']} (last_sync={last_sync['reference']})")
+    if cfg.retrieval.mode == "hybrid":
+        print(f"  embedding: {embedded_chunks}/{eligible_chunks} chunks (model={cfg.retrieval.embedding.model})")
     print(f"  trusted  : {len(trusted_projs)} repo(s)")
     if git_ctx:
         print(f"  cwd repo : {git_ctx[2]} (trusted={cur_trusted})")
@@ -1150,9 +1208,24 @@ def build_parser() -> argparse.ArgumentParser:
     s_search.add_argument("--all-chunks", action="store_true", help="Show all matching chunks instead of collapsing per doc.")
     s_search.add_argument("--no-sync", action="store_true")
     s_search.add_argument("--no-hybrid", action="store_true", help="Force offline FTS5 search even when hybrid retrieval is enabled.")
+    rerank_grp = s_search.add_mutually_exclusive_group()
+    rerank_grp.add_argument(
+        "--rerank",
+        dest="rerank_override",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Enable rerank for this query (requires configured [retrieval.rerank]).",
+    )
+    rerank_grp.add_argument(
+        "--no-rerank",
+        dest="rerank_override",
+        action="store_false",
+        default=argparse.SUPPRESS,
+        help="Disable rerank for this query even if [retrieval.rerank].enabled is true.",
+    )
     s_search.add_argument("--raw-output", action="store_true")
     s_search.add_argument("--json", action="store_true")
-    s_search.set_defaults(func=_cmd_search)
+    s_search.set_defaults(func=_cmd_search, rerank_override=None)
 
     s_ho = sub.add_parser("handoff", help="Read-only cross-agent session list, search, and show.")
     ho_sub = s_ho.add_subparsers(dest="handoff_cmd", required=True)
@@ -1364,4 +1437,7 @@ def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint."""
     parser = build_parser()
     args = parser.parse_args(argv)
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except KeyboardInterrupt:
+        return 130
