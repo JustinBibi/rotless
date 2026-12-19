@@ -17,7 +17,10 @@ description: >-
    - Archive obsolete notes cleanly: `rotless archive <id>`
    - Confirm still valid: `rotless verify <id>` (add `--extend 90` or `--clear-stale` if `stale_after` expired)
    - Share a personal card with the repo team: `rotless promote <id> --apply`
-4. Distill inbox candidates on user request: run `rotless review --json [--project] [--source <agent>]` (inspecting structured `cue`, `lesson`, `evidence`, and `resolution_turn` fields when paired), save with `rotless add ... --from-candidate <hash>` (or `rotless supersede ... --from-candidate <hash> --apply`), or dismiss with `rotless review --mark <hash> --action ignored`.
+4. Conversational triage & distillation (when the user asks to review/clean up memories or responds to a `rotless hygiene nudge`):
+   - **Fetch**: Run `rotless review --json [--project] [--source <agent>]` (inspect `cue`, `lesson`, `evidence`, `resolution_turn`, and inline redacted `similar_cards` previews) and optionally `rotless lint --json`.
+   - **Polish & Compare**: Rewrite rough drafts into crisp 1–2 sentence `Cue – Lesson – Evidence` lessons. When `similar_cards` or `duplicate_candidates`/`low_efficacy_warnings` exist, show a brief side-by-side summary (*Existing card vs. New draft / Issue*) and recommend a concrete action per item (`approve global`, `save local`, `supersede <id>`, `archive`, `verify --verdict helped|hurt`, or `ignore`).
+   - **Single-Turn Batch Closure**: Wait for one short confirmation (e.g. *"1 supersede, 2 local, 3 ignore"*), then execute all mutations in one pass (`rotless add ... --from-candidate <hash>`, `rotless supersede <old_id> ... --from-candidate <hash> --apply`, `rotless review --mark <hash> --action ignored`, `rotless archive <id>`, `rotless verify <id>`).
 5. Resume context from other coding agents: `rotless handoff list` / `rotless handoff search "<query>"` / `rotless handoff show <id>`.
 6. Check hygiene & infrastructure health: `rotless lint [--format github]` (`--fix --apply` for deterministic card/perm fixes) and `rotless doctor [--fix --apply]`.
 7. Migrate static rule files cleanly: `rotless import <file> [--apply]` and `rotless export [-o AGENTS.md]`. For MCP-enabled clients, generate config via `rotless mcp --print-config [--read-only]`.

@@ -683,3 +683,128 @@ def test_trace_audit_resolution_precision_zh_interrogatives_and_inline_code() ->
     formatted = _format_inline_code(triple)
     assert formatted.startswith("```` ") and formatted.endswith(" ````")
     assert triple in formatted
+
+
+def test_review_json_includes_redacted_similar_cards_and_fts_backfill(
+    cfg: RotlessConfig,
+    capsys,
+) -> None:
+    from datetime import datetime, timezone
+
+    from rotless.review import mark_review_candidate
+    from rotless.store import connect_ro, get_sync_meta
+    from rotless.vault import add_card, archive_card
+
+    # 1. Title-matching active card + FTS5-only content-matching active card (with synthetic secret & ZWSP) + archived card.
+    secret_token = "ghp_" + "A" * 36
+    title_card = add_card(
+        cfg,
+        "Always pin SQLite WAL busy_timeout before concurrent reads.",
+        tags="global,sqlite",
+        title="Recurring error: sqlite3.OperationalError: database is locked",
+    )
+    fts_card = add_card(
+        cfg,
+        (
+            "When encountering sqlite3 OperationalError database is locked during bulk sync, "
+            f"use retry loop.\u200b Debug token: {secret_token}. " + ("extra detail " * 50)
+        ),
+        tags="global,sqlite",
+        title="Concurrent Index Retry Policy",
+        allow_redacted=True,
+        force=True,
+    )
+    archived_card = add_card(
+        cfg,
+        "Old archived note about sqlite3.OperationalError database is locked.",
+        tags="global,sqlite",
+        title="Obsolete SQLite Lock Note",
+        force=True,
+    )
+    archive_card(cfg, archived_card["id"])
+
+    # 2. Seed a session with repeated error cluster.
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _insert_session_doc(
+        cfg,
+        session_id="sim-01",
+        updated_at=now_iso,
+        chunks_text=[
+            f"[1 | {now_iso} | assistant]\nsqlite3.OperationalError: database is locked\nCommand exited with code 1\n\n"
+            f"[2 | {now_iso} | assistant]\nsqlite3.OperationalError: database is locked\nCommand exited with code 1\n\n"
+            f"[3 | {now_iso} | assistant]\nIncreased busy_timeout and tests passed."
+        ],
+    )
+
+    assert run_review(cfg, days=30, limit=5, no_sync=True, as_json=True) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert "untrusted" in payload["trust_notice"].lower()
+    assert payload["pending_count"] >= 1
+
+    item = next(
+        (it for it in payload["items"] if "sqlite3.OperationalError" in it["title"]),
+        payload["items"][0],
+    )
+    similar = item["similar_cards"]
+    assert len(similar) >= 2
+    by_id = {s["doc_id"]: s for s in similar}
+    assert title_card["id"] in by_id
+    assert fts_card["id"] in by_id
+    assert archived_card["id"] not in by_id
+    assert by_id[fts_card["id"]]["reason"] == "content overlap"
+    for card_info in similar:
+        assert card_info["origin"] == "global"
+        assert card_info["card_id"]
+        preview = card_info["body_preview"]
+        assert len(preview) <= 400
+        assert secret_token not in preview
+        assert "\u200b" not in preview
+
+    # sync_meta records last_review_at & pending_review_count, and marking decrements pending_review_count.
+    conn_ro = connect_ro(cfg.db_path)
+    assert conn_ro is not None
+    assert get_sync_meta(conn_ro, "last_review_at")
+    before_pending = int(get_sync_meta(conn_ro, "pending_review_count") or "0")
+    conn_ro.close()
+    assert before_pending == payload["pending_count"]
+
+    mark_review_candidate(cfg, item["candidate_hash"], "ignored")
+    conn_ro2 = connect_ro(cfg.db_path)
+    assert conn_ro2 is not None
+    after_pending = int(get_sync_meta(conn_ro2, "pending_review_count") or "0")
+    conn_ro2.close()
+    assert after_pending == max(0, before_pending - 1)
+
+
+def test_review_interactive_supersede_supports_preview_command(
+    cfg: RotlessConfig,
+    capsys,
+) -> None:
+    from datetime import datetime, timezone
+
+    from rotless.vault import add_card
+
+    old = add_card(
+        cfg,
+        "Legacy instruction for handling uv lock timeouts in CI.",
+        tags="global,ci",
+        title="Recurring error: TimeoutError: uv lock timeout",
+    )
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _insert_session_doc(
+        cfg,
+        session_id="sup-prev",
+        updated_at=now_iso,
+        chunks_text=[
+            f"[1 | {now_iso} | assistant]\nTimeoutError: uv lock timeout\n\n"
+            f"[2 | {now_iso} | assistant]\nTimeoutError: uv lock timeout\n\n"
+            f"[3 | {now_iso} | assistant]\nAdded --offline flag and tests passed."
+        ],
+    )
+
+    answers = iter(["s", "v 1", "1"])
+    assert run_review(cfg, days=30, limit=5, no_sync=True, prompt_fn=lambda _: next(answers)) == 0
+    out = capsys.readouterr().out
+    assert "Preview [1]" in out
+    assert "Legacy instruction for handling uv lock timeouts in CI." in out
+    assert f"Superseded {old['id']} ->" in out

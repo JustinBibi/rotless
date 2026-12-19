@@ -22,7 +22,9 @@ from .store import (
     connect_ro,
     get_document_columns,
     get_efficacy_map,
+    get_sync_meta,
     is_project_trusted,
+    record_sync_meta_best_effort,
     record_warmup_injections,
 )
 from .text_utils import (
@@ -48,6 +50,94 @@ _TYPE_SCORES = {
     "architecture": 15.0,
     "rule": 15.0,
 }
+_NUDGE_UNREVIEWED_SESSIONS_THRESHOLD = 5
+
+
+def _compute_hygiene_nudge(
+    conn: Any,
+    cfg: RotlessConfig,
+    *,
+    now: datetime,
+    efficacy_map: dict[str, dict[str, Any]],
+) -> tuple[str, str]:
+    """Check SQLite-only hygiene signals (<1ms) and return (nudge_line, explain_note)."""
+    if not cfg.warmup.nudge_enabled:
+        return "", "nudge=disabled"
+    if conn is None:
+        return "", "nudge=skipped (no db)"
+
+    cooldown_days = cfg.warmup.nudge_cooldown_days
+    if cooldown_days > 0:
+        last_nudge = get_sync_meta(conn, "last_nudge_at") or ""
+        last_dt = parse_iso_datetime(last_nudge)
+        if last_dt is not None and (now - last_dt).total_seconds() < cooldown_days * 86400:
+            return "", f"nudge=cooldown ({last_nudge})"
+
+    rows = conn.execute("SELECT card_id, status, stale_after FROM documents WHERE scope = 'memory'").fetchall()
+    stale_count = 0
+    low_eff_count = 0
+    seen_card_ids: set[str] = set()
+    min_inj = cfg.lint.min_efficacy_injections
+
+    for row in rows:
+        if str(row["status"] or "stable").lower() in DEMOTED_STATUSES:
+            continue
+        if is_stale(row["stale_after"], now=now):
+            stale_count += 1
+        cid = str(row["card_id"] or "")
+        if cid and cid not in seen_card_ids:
+            seen_card_ids.add(cid)
+            eff = efficacy_map.get(cid)
+            if eff is not None:
+                hurt = int(eff.get("hurt") or 0)
+                helped = int(eff.get("helped") or 0)
+                injections = int(eff.get("injections") or 0)
+                if hurt > helped or (min_inj > 0 and injections >= min_inj and helped == 0):
+                    low_eff_count += 1
+
+    pending_review = 0
+    raw_pending = get_sync_meta(conn, "pending_review_count")
+    if raw_pending is not None:
+        try:
+            pending_review = max(0, int(raw_pending))
+        except ValueError:
+            pending_review = 0
+
+    unreviewed_sessions = 0
+    review_signal = 0
+    if pending_review == 0:
+        last_review = (get_sync_meta(conn, "last_review_at") or "").strip()
+        if last_review:
+            cnt_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM documents WHERE scope = 'session' AND updated_at > ?",
+                (last_review,),
+            ).fetchone()
+        else:
+            cnt_row = conn.execute("SELECT COUNT(*) AS cnt FROM documents WHERE scope = 'session'").fetchone()
+        unreviewed_sessions = int(cnt_row["cnt"]) if cnt_row else 0
+        if unreviewed_sessions >= _NUDGE_UNREVIEWED_SESSIONS_THRESHOLD:
+            review_signal = 1
+
+    total = stale_count + low_eff_count + pending_review + review_signal
+    if total < cfg.warmup.nudge_min_issues:
+        return "", f"nudge=below_threshold ({total}/{cfg.warmup.nudge_min_issues})"
+
+    parts: list[str] = []
+    if stale_count:
+        parts.append(f"{stale_count} stale")
+    if low_eff_count:
+        parts.append(f"{low_eff_count} low-efficacy")
+    if pending_review:
+        parts.append(f"{pending_review} pending review")
+    elif review_signal:
+        parts.append(f"{unreviewed_sessions} unreviewed sessions")
+    detail = ", ".join(parts)
+    nudge = (
+        f"[rotless hygiene nudge: {total} item(s) need attention ({detail}). "
+        "Briefly mention this to the user once and offer to triage via "
+        "'rotless review --json' or 'rotless lint --json' if they want.]"
+    )
+    return nudge, f"nudge=triggered ({detail})"
 
 
 def resolve_warmup_cwd(explicit_cwd: str | Path | None = None) -> Path:
@@ -409,6 +499,7 @@ def run_warmup(
             "cards": [],
             "context_text": "",
             "untrusted_notice": "",
+            "hygiene_nudge": "",
             "elapsed_ms": round((time.monotonic() - t0) * 1000, 2),
             "explain": ["warmup disabled in config.toml"],
             "char_count": 0,
@@ -435,6 +526,7 @@ def run_warmup(
 
     conn = connect_ro(cfg.db_path, busy_timeout_ms=50)
     untrusted_notice = ""
+    hygiene_nudge = ""
     proj_cards: list[dict[str, Any]] = []
     changed_paths: set[str] = set()
     efficacy_map: dict[str, dict[str, Any]] = {}
@@ -494,6 +586,16 @@ def run_warmup(
             efficacy_map=efficacy_map,
         )
         explain_lines.append(f"global candidate cards: {len(global_cards)}")
+        if explain:
+            explain_lines.append("nudge=suppressed (--explain)")
+        else:
+            hygiene_nudge, nudge_note = _compute_hygiene_nudge(
+                conn,
+                cfg,
+                now=ref_now,
+                efficacy_map=efficacy_map,
+            )
+            explain_lines.append(nudge_note)
     finally:
         if conn is not None:
             conn.close()
@@ -517,11 +619,19 @@ def run_warmup(
         explain=explain,
         explain_lines=explain_lines,
     )
+    now_iso = ref_now.strftime("%Y-%m-%dT%H:%M:%SZ")
     if selected and not explain and track_efficacy:
         record_warmup_injections(
             cfg.db_path,
             [str(c["card_id"]) for c in selected if c.get("card_id")],
-            ref_now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            now_iso,
+            busy_timeout_ms=20,
+        )
+    if hygiene_nudge and not explain:
+        record_sync_meta_best_effort(
+            cfg.db_path,
+            "last_nudge_at",
+            now_iso,
             busy_timeout_ms=20,
         )
     elapsed_ms = round((time.monotonic() - t0) * 1000, 2)
@@ -529,6 +639,7 @@ def run_warmup(
         "cards": selected,
         "context_text": context_text,
         "untrusted_notice": untrusted_notice,
+        "hygiene_nudge": hygiene_nudge,
         "elapsed_ms": elapsed_ms,
         "explain": explain_lines,
         "char_count": len(context_text),
@@ -548,20 +659,26 @@ def emit_warmup_output(
         print(result["untrusted_notice"], file=sys.stderr)
 
     ctx = str(result.get("context_text") or "")
+    nudge = str(result.get("hygiene_nudge") or "")
     if fmt in ("claude-hook", "codex-hook"):
-        if ctx:
+        hook_ctx = f"{ctx}\n\n{nudge}" if (ctx and nudge) else (ctx or nudge)
+        if hook_ctx:
             payload = {
                 "hookSpecificOutput": {
                     "hookEventName": "SessionStart",
-                    "additionalContext": ctx,
+                    "additionalContext": hook_ctx,
                 }
             }
             print(json.dumps(payload, ensure_ascii=False))
         return 0
 
     if fmt == "agy-hook":
-        print(json.dumps({"additionalContext": ctx} if ctx else {}, ensure_ascii=False))
+        hook_ctx = f"{ctx}\n\n{nudge}" if (ctx and nudge) else (ctx or nudge)
+        print(json.dumps({"additionalContext": hook_ctx} if hook_ctx else {}, ensure_ascii=False))
         return 0
+
+    if nudge:
+        print(nudge, file=sys.stderr)
 
     tty = sys.stdout.isatty() if is_tty is None else is_tty
     cards = result.get("cards") or []

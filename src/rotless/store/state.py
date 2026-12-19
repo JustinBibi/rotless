@@ -100,6 +100,10 @@ def set_review_decision(
     expires_at: str = "",
 ) -> None:
     """Persist an approval, supersede, ignore, or snooze decision in review_state."""
+    existed = conn.execute(
+        "SELECT 1 FROM review_state WHERE candidate_hash = ?",
+        (candidate_hash,),
+    ).fetchone()
     conn.execute(
         """
         INSERT INTO review_state(candidate_hash, kind, action, decided_at, expires_at, target_doc_id)
@@ -113,6 +117,15 @@ def set_review_decision(
         """,
         (candidate_hash, kind, action, _now_iso(), expires_at, target_doc_id),
     )
+    if existed is None:
+        raw_pending = get_sync_meta(conn, "pending_review_count")
+        if raw_pending is not None:
+            try:
+                cur_pending = int(raw_pending)
+                if cur_pending > 0:
+                    set_sync_meta(conn, "pending_review_count", str(cur_pending - 1))
+            except ValueError:
+                pass
 
 
 def get_sync_meta(conn: sqlite3.Connection, key: str) -> str | None:
@@ -154,6 +167,49 @@ def _row_to_efficacy_dict(row: sqlite3.Row) -> dict[str, Any]:
         "last_verdict": str(row["last_verdict"] or ""),
         "last_verdict_at": str(row["last_verdict_at"] or ""),
     }
+
+
+def record_sync_meta_best_effort(
+    db_path: Path,
+    key: str,
+    value: str,
+    *,
+    busy_timeout_ms: int = 20,
+) -> bool:
+    """Best-effort non-blocking WAL write updating a single sync_meta key."""
+    clean_key = (key or "").strip()
+    if (
+        not clean_key
+        or any(p.is_symlink() for p in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")))
+        or not db_path.is_file()
+    ):
+        return False
+    timeout_sec = max(0.005, busy_timeout_ms / 1000.0)
+    uri = f"file:{quote(str(db_path), safe='/:')}?mode=rw"
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=timeout_sec, isolation_level=None)
+        conn.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)}")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            set_sync_meta(conn, clean_key, value)
+            conn.execute("COMMIT")
+            return True
+        except sqlite3.Error:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            return False
+    except (sqlite3.Error, OSError):
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
 
 
 def record_warmup_injections(

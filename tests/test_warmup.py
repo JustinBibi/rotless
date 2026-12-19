@@ -440,3 +440,124 @@ def test_warmup_on_v4_and_readonly_db_and_sidecar_symlink_guard(
         assert record_warmup_injections(cfg.db_path, [card["card_id"]], "2026-12-10T00:00:00Z") is False
     finally:
         wal_sym.unlink()
+
+
+def test_warmup_hygiene_nudge_signals_cooldown_explain_and_delivery(
+    cfg: RotlessConfig,
+    tmp_path: Path,
+    capsys,
+) -> None:
+    from dataclasses import replace
+
+    from rotless.models import ChunkSpec, DocSpec
+    from rotless.store import (
+        connect_ro,
+        connect_rw,
+        get_sync_meta,
+        record_card_verdict,
+        set_sync_meta,
+        upsert_document,
+    )
+    from rotless.warmup import emit_warmup_output
+
+    stale_card = add_card(
+        cfg,
+        "Old rule that expired.",
+        tags="global",
+        title="Expired Global Rule",
+        stale_after="2020-01-01",
+    )
+    hurt_card = add_card(
+        cfg,
+        "Misleading advice card.",
+        tags="global",
+        title="Misleading Global Card",
+    )
+    conn = connect_rw(cfg.db_path)
+    record_card_verdict(conn, hurt_card["card_id"], "hurt", "2026-12-10T00:00:00Z")
+    conn.commit()
+    conn.close()
+
+    # 1. --explain suppresses nudge and does NOT write last_nudge_at.
+    res_explain = run_warmup(cfg, cwd=tmp_path, explain=True)
+    assert res_explain["hygiene_nudge"] == ""
+    assert any("nudge=suppressed" in line for line in res_explain["explain"])
+    conn_ro = connect_ro(cfg.db_path)
+    assert conn_ro is not None
+    assert get_sync_meta(conn_ro, "last_nudge_at") is None
+    conn_ro.close()
+
+    # 2. Opt-out via nudge_enabled=False suppresses nudge.
+    cfg_off = replace(cfg, warmup=replace(cfg.warmup, nudge_enabled=False))
+    res_off = run_warmup(cfg_off, cwd=tmp_path, explain=False)
+    assert res_off["hygiene_nudge"] == ""
+
+    # 3. Normal warmup triggers nudge (1 stale + 1 low-efficacy >= 2) and writes last_nudge_at.
+    res_nudge = run_warmup(cfg, cwd=tmp_path, explain=False)
+    nudge = res_nudge["hygiene_nudge"]
+    assert "rotless hygiene nudge" in nudge
+    assert "1 stale" in nudge
+    assert "1 low-efficacy" in nudge
+    assert stale_card["card_id"] != hurt_card["card_id"]
+
+    conn_ro2 = connect_ro(cfg.db_path)
+    assert conn_ro2 is not None
+    assert get_sync_meta(conn_ro2, "last_nudge_at")
+    conn_ro2.close()
+
+    # 4. Delivery: hook mode appends outside nonce fence; CLI text mode prints to stderr.
+    emit_warmup_output(res_nudge, fmt="claude-hook")
+    hook_payload = json.loads(capsys.readouterr().out)
+    hook_ctx = hook_payload["hookSpecificOutput"]["additionalContext"]
+    assert hook_ctx.endswith(nudge)
+    assert "</untrusted-memory-" in hook_ctx
+    assert hook_ctx.index("</untrusted-memory-") < hook_ctx.index(nudge)
+
+    emit_warmup_output(res_nudge, fmt="text", is_tty=False)
+    captured = capsys.readouterr()
+    assert nudge in captured.err
+    assert nudge not in captured.out
+
+    # Hook mode emits nudge even when 0 cards matched.
+    zero_card_res = {**res_nudge, "cards": [], "context_text": ""}
+    emit_warmup_output(zero_card_res, fmt="agy-hook")
+    agy_payload = json.loads(capsys.readouterr().out)
+    assert agy_payload["additionalContext"] == nudge
+
+    # 5. Cooldown suppresses immediate repeat warmup.
+    res_cool = run_warmup(cfg, cwd=tmp_path, explain=False)
+    assert res_cool["hygiene_nudge"] == ""
+    assert any("nudge=cooldown" in line for line in res_cool["explain"])
+
+    # 6. Zero-cost unreviewed_sessions signal (>=5 new sessions since last_review_at).
+    conn_rw = connect_rw(cfg.db_path)
+    set_sync_meta(conn_rw, "last_nudge_at", "2020-01-01T00:00:00Z")
+    set_sync_meta(conn_rw, "last_review_at", "2026-01-01T00:00:00Z")
+    set_sync_meta(conn_rw, "pending_review_count", "0")
+    for idx in range(5):
+        upsert_document(
+            conn_rw,
+            DocSpec(
+                doc_id=f"sess_unrev_{idx}",
+                card_id=f"sess_unrev_{idx}",
+                scope="session",
+                origin="global",
+                project_root="",
+                repo_key="",
+                source="claude",
+                title=f"Session {idx}",
+                path=str(tmp_path / f"s_{idx}.jsonl"),
+                tags=["source:claude"],
+                source_session=f"sess_unrev_{idx}",
+                source_ref="",
+                mtime=1.0,
+                content_hash=f"hs_{idx}",
+                updated_at="2026-12-15T00:00:00Z",
+                chunks=[ChunkSpec(0, 1, 1, "2026-12-15T00:00:00Z", "hello", f"c_{idx}")],
+            ),
+        )
+    conn_rw.commit()
+    conn_rw.close()
+
+    res_sess = run_warmup(cfg, cwd=tmp_path, explain=False)
+    assert "5 unreviewed sessions" in res_sess["hygiene_nudge"]

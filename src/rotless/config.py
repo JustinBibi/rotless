@@ -31,6 +31,9 @@ max_chars = 2500
 max_cards = 8
 include_global_fallback = true   # Only cards explicitly tagged "global"
 git_diff_boost = false
+nudge_enabled = true
+nudge_cooldown_days = 3
+nudge_min_issues = 2
 
 [review]
 default_days = 14
@@ -46,7 +49,18 @@ check_ungrounded = false
 _KNOWN_TOP_KEYS = frozenset({"config_version", "storage", "warmup", "review", "lint", "collections", "retrieval"})
 _KNOWN_SECTION_KEYS: dict[str, frozenset[str]] = {
     "storage": frozenset({"data_dir", "memories_dir", "session_ttl_days", "chunk_chars", "chunk_overlap"}),
-    "warmup": frozenset({"enabled", "max_chars", "max_cards", "include_global_fallback", "git_diff_boost"}),
+    "warmup": frozenset(
+        {
+            "enabled",
+            "max_chars",
+            "max_cards",
+            "include_global_fallback",
+            "git_diff_boost",
+            "nudge_enabled",
+            "nudge_cooldown_days",
+            "nudge_min_issues",
+        }
+    ),
     "review": frozenset({"default_days", "max_items"}),
     "lint": frozenset({"duplicate_threshold", "max_pinned_warning", "min_efficacy_injections", "check_ungrounded"}),
     "retrieval": frozenset(
@@ -97,6 +111,9 @@ class WarmupConfig:
     max_cards: int = 8
     include_global_fallback: bool = True
     git_diff_boost: bool = False
+    nudge_enabled: bool = True
+    nudge_cooldown_days: int = 3
+    nudge_min_issues: int = 2
 
 
 @dataclass(frozen=True)
@@ -656,6 +673,9 @@ def load_config(home_override: str | Path | None = None, *, quiet: bool = False)
         max_cards=_as_int(w_raw.get("max_cards"), 8, minimum=1),
         include_global_fallback=bool(w_raw.get("include_global_fallback", True)),
         git_diff_boost=bool(w_raw.get("git_diff_boost", False)),
+        nudge_enabled=bool(w_raw.get("nudge_enabled", True)),
+        nudge_cooldown_days=_as_int(w_raw.get("nudge_cooldown_days"), 3, minimum=0),
+        nudge_min_issues=_as_int(w_raw.get("nudge_min_issues"), 2, minimum=1),
     )
     review = ReviewConfig(
         default_days=_as_int(r_raw.get("default_days"), 14, minimum=1),
