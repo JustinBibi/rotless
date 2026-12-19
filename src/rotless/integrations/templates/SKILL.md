@@ -9,13 +9,13 @@ description: >-
 # `rotless` Memory & Cross-Agent Handoff
 
 ## Rules
-1. Search before guessing: `rotless search "<topic>" --scope memory [--type pitfall] [--status stable] [--origin local] [--since 7d]` (or filter-only without query text).
-2. Record durable lessons (never store secrets): `rotless add "<concise lesson>" --tags "<tag1>,<tag2>" [--aliases "alt1,alt2"] [--anchors "src/path.py::Symbol"] [--priority high] --verified`. When distilling new cards, prefer the optional `Cue – Lesson – Evidence` structure (`## Cue` trigger/symptom, `## Lesson` actionable fix/check, `## Evidence` session or verification proof).
+1. Search before guessing (and **2-strike recall rule** — after 2 consecutive failures on the same error or environment issue, stop blind retries and search immediately): `rotless search "<topic>" --scope memory [--type pitfall] [--status stable] [--origin local] [--since 7d]` (or `--scope session` for raw troubleshooting history).
+2. Record only high-signal durable lessons (never store secrets) using the **3-question admission gate**: skip anything already obvious from reading the code, require an actionable defensive check for next time, and name the concrete failure mode or shortcut it blocks. Use `rotless add "<concise lesson>" --tags "<tag1>,<tag2>" [--aliases "alt1,alt2"] [--anchors "src/path.py::Symbol"] [--priority high] --verified` with the `Cue – Lesson – Evidence` structure (`## Cue`, `## Lesson`, `## Evidence`).
 3. Evolve, edit, archive, or re-verify outdated memories instead of piling duplicates:
    - Edit in-place: `rotless edit <id> --title "..." [--add-alias "alt"] --add-anchor "src/file.py" --verify`
    - Replace: `rotless supersede <old_id> "<updated truth>" --apply`
    - Archive obsolete notes cleanly: `rotless archive <id>`
-   - Confirm still valid: `rotless verify <id>` (add `--extend 90` or `--clear-stale` if `stale_after` expired)
+   - Confirm or score efficacy: `rotless verify <id> [--verdict helped|no_effect|hurt]` (add `--extend 90` or `--clear-stale` if `stale_after` expired; record `helped`/`hurt` only when clearly isolated to that card—skip or use `no_effect` for bundled/confounded changes)
    - Share a personal card with the repo team: `rotless promote <id> --apply`
 4. Conversational triage & distillation (when the user asks to review/clean up memories or responds to a `rotless hygiene nudge`):
    - **Fetch**: Run `rotless review --json [--project] [--source <agent>]` (inspect `cue`, `lesson`, `evidence`, `resolution_turn`, and inline redacted `similar_cards` previews) and optionally `rotless lint --json`.

@@ -135,11 +135,14 @@ def test_init_updates_outdated_skill_and_cursor_templates_without_rewriting_hook
     assert "## Cue" in expected_skill and "## Lesson" in expected_skill and "## Evidence" in expected_skill
     assert "similar_cards" in expected_skill
     assert "Single-Turn Batch Closure" in expected_skill
+    assert "2-strike recall rule" in expected_skill
+    assert "3-question admission gate" in expected_skill
     for sp in skill_paths:
         assert sp.read_text(encoding="utf-8") == expected_skill
     expected_cursor = load_template("cursor_rule.mdc")
     assert "Cue – Lesson – Evidence" in expected_cursor
     assert "similar_cards" in expected_cursor
+    assert "2 consecutive failures" in expected_cursor
     assert cursor_rule.read_text(encoding="utf-8") == expected_cursor
 
     # Subsequent init is a clean no-op again.

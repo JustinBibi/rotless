@@ -140,6 +140,67 @@ def _compute_hygiene_nudge(
     return nudge, f"nudge=triggered ({detail})"
 
 
+def _evaluate_hygiene_nudge(
+    conn: Any,
+    cfg: RotlessConfig,
+    *,
+    now: datetime,
+    efficacy_map: dict[str, dict[str, Any]],
+    explain: bool,
+) -> tuple[str, str]:
+    """Run read-only hygiene check; under --explain, expose diagnostics without emitting."""
+    nudge, note = _compute_hygiene_nudge(conn, cfg, now=now, efficacy_map=efficacy_map)
+    if not explain:
+        return nudge, note
+    diag = note.replace("nudge=triggered", "nudge=would_trigger", 1)
+    return "", f"{diag} [suppressed by --explain]"
+
+
+def _run_warmup_nudge_only(
+    cfg: RotlessConfig,
+    *,
+    ref_now: datetime,
+    now_iso: str,
+    explain: bool,
+    t0: float,
+) -> dict[str, Any]:
+    """Fast-path warmup that skips card loading and emits only the hygiene nudge."""
+    explain_lines = ["mode=nudge-only"]
+    hygiene_nudge = ""
+    conn = connect_ro(cfg.db_path, busy_timeout_ms=50)
+    try:
+        efficacy_map = get_efficacy_map(conn)
+        hygiene_nudge, nudge_note = _evaluate_hygiene_nudge(
+            conn,
+            cfg,
+            now=ref_now,
+            efficacy_map=efficacy_map,
+            explain=explain,
+        )
+        explain_lines.append(nudge_note)
+    finally:
+        if conn is not None:
+            conn.close()
+    if hygiene_nudge and not explain:
+        record_sync_meta_best_effort(
+            cfg.db_path,
+            "last_nudge_at",
+            now_iso,
+            busy_timeout_ms=20,
+        )
+    return {
+        "cards": [],
+        "context_text": "",
+        "untrusted_notice": "",
+        "hygiene_nudge": hygiene_nudge,
+        "nudge_only": True,
+        "elapsed_ms": round((time.monotonic() - t0) * 1000, 2),
+        "explain": explain_lines,
+        "char_count": 0,
+        "est_tokens": 0,
+    }
+
+
 def resolve_warmup_cwd(explicit_cwd: str | Path | None = None) -> Path:
     """Resolve working directory from explicit arg, stdin hook JSON, or process cwd."""
     if explicit_cwd:
@@ -491,6 +552,7 @@ def run_warmup(
     explain: bool = False,
     git_diff_boost: bool | None = None,
     track_efficacy: bool = True,
+    nudge_only: bool = False,
 ) -> dict[str, Any]:
     """Assemble budgeted, context-scored, nonce-fenced warmup context for the current directory."""
     t0 = time.monotonic()
@@ -500,6 +562,7 @@ def run_warmup(
             "context_text": "",
             "untrusted_notice": "",
             "hygiene_nudge": "",
+            "nudge_only": nudge_only,
             "elapsed_ms": round((time.monotonic() - t0) * 1000, 2),
             "explain": ["warmup disabled in config.toml"],
             "char_count": 0,
@@ -507,6 +570,9 @@ def run_warmup(
         }
 
     ref_now = datetime.now(timezone.utc)
+    now_iso = ref_now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    if nudge_only:
+        return _run_warmup_nudge_only(cfg, ref_now=ref_now, now_iso=now_iso, explain=explain, t0=t0)
     resolved_cwd = cwd or Path.cwd()
     git_ctx = find_git_context(resolved_cwd)
     project_root = git_ctx[0] if git_ctx is not None else None
@@ -586,16 +652,14 @@ def run_warmup(
             efficacy_map=efficacy_map,
         )
         explain_lines.append(f"global candidate cards: {len(global_cards)}")
-        if explain:
-            explain_lines.append("nudge=suppressed (--explain)")
-        else:
-            hygiene_nudge, nudge_note = _compute_hygiene_nudge(
-                conn,
-                cfg,
-                now=ref_now,
-                efficacy_map=efficacy_map,
-            )
-            explain_lines.append(nudge_note)
+        hygiene_nudge, nudge_note = _evaluate_hygiene_nudge(
+            conn,
+            cfg,
+            now=ref_now,
+            efficacy_map=efficacy_map,
+            explain=explain,
+        )
+        explain_lines.append(nudge_note)
     finally:
         if conn is not None:
             conn.close()
@@ -640,6 +704,7 @@ def run_warmup(
         "context_text": context_text,
         "untrusted_notice": untrusted_notice,
         "hygiene_nudge": hygiene_nudge,
+        "nudge_only": False,
         "elapsed_ms": elapsed_ms,
         "explain": explain_lines,
         "char_count": len(context_text),
@@ -679,6 +744,13 @@ def emit_warmup_output(
 
     if nudge:
         print(nudge, file=sys.stderr)
+
+    if result.get("nudge_only"):
+        if explain:
+            print("[Explain]")
+            for line in result.get("explain") or []:
+                print(f"  {line}")
+        return 0
 
     tty = sys.stdout.isatty() if is_tty is None else is_tty
     cards = result.get("cards") or []

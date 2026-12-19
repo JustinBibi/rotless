@@ -478,10 +478,13 @@ def test_warmup_hygiene_nudge_signals_cooldown_explain_and_delivery(
     conn.commit()
     conn.close()
 
-    # 1. --explain suppresses nudge and does NOT write last_nudge_at.
+    # 1. --explain suppresses nudge and does NOT write last_nudge_at, while exposing diagnostics.
     res_explain = run_warmup(cfg, cwd=tmp_path, explain=True)
     assert res_explain["hygiene_nudge"] == ""
-    assert any("nudge=suppressed" in line for line in res_explain["explain"])
+    assert any(
+        "nudge=would_trigger" in line and "1 stale" in line and "suppressed by --explain" in line
+        for line in res_explain["explain"]
+    )
     conn_ro = connect_ro(cfg.db_path)
     assert conn_ro is not None
     assert get_sync_meta(conn_ro, "last_nudge_at") is None
@@ -561,3 +564,54 @@ def test_warmup_hygiene_nudge_signals_cooldown_explain_and_delivery(
 
     res_sess = run_warmup(cfg, cwd=tmp_path, explain=False)
     assert "5 unreviewed sessions" in res_sess["hygiene_nudge"]
+
+
+def test_warmup_nudge_only_skips_cards_and_injections(
+    cfg: RotlessConfig,
+    tmp_path: Path,
+    capsys,
+) -> None:
+    from rotless.store import connect_ro, connect_rw, get_efficacy_map, record_card_verdict
+    from rotless.warmup import emit_warmup_output
+
+    add_card(cfg, "Active global card that must NOT be injected.", tags="global", title="Active Global Card")
+    add_card(cfg, "Expired rule.", tags="global", title="Expired Rule", stale_after="2020-01-01")
+    hurt = add_card(cfg, "Bad advice.", tags="global", title="Bad Advice")
+    conn = connect_rw(cfg.db_path)
+    record_card_verdict(conn, hurt["card_id"], "hurt", "2026-12-10T00:00:00Z")
+    conn.commit()
+    conn.close()
+
+    res = run_warmup(cfg, cwd=tmp_path, nudge_only=True)
+    assert res["nudge_only"] is True
+    assert res["cards"] == []
+    assert res["context_text"] == ""
+    assert "rotless hygiene nudge" in res["hygiene_nudge"]
+
+    # No card injections should be recorded in nudge-only mode.
+    conn_ro = connect_ro(cfg.db_path)
+    assert conn_ro is not None
+    eff = get_efficacy_map(conn_ro)
+    conn_ro.close()
+    assert eff.get(hurt["card_id"], {}).get("injections", 0) == 0
+
+    # Text output is silent on stdout and emits only the nudge on stderr.
+    emit_warmup_output(res, fmt="text", is_tty=True)
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "rotless hygiene nudge" in captured.err
+
+    # Cooldown hit in nudge-only hook mode produces zero output (0 tokens).
+    res_cool = run_warmup(cfg, cwd=tmp_path, nudge_only=True)
+    assert res_cool["hygiene_nudge"] == ""
+    emit_warmup_output(res_cool, fmt="claude-hook")
+    assert capsys.readouterr().out == ""
+
+    # End-to-end CLI argument parsing for --nudge-only --explain.
+    from rotless.cli import main as cli_main
+
+    assert cli_main(["--home", str(cfg.data_dir), "warmup", "--nudge-only", "--explain"]) == 0
+    cli_out = capsys.readouterr().out
+    assert "mode=nudge-only" in cli_out
+    assert "nudge=cooldown" in cli_out
+    assert "suppressed by --explain" in cli_out

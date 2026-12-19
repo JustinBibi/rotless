@@ -26,6 +26,7 @@ def _cmd_warmup(args: argparse.Namespace) -> int:
         budget=args.budget,
         explain=args.explain,
         git_diff_boost=args.git_diff,
+        nudge_only=args.nudge_only,
     )
     return emit_warmup_output(res, fmt=args.format, explain=args.explain)
 
@@ -1471,6 +1472,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Boost cards anchored to modified git files in trusted repos.",
     )
     s_warm.add_argument("--explain", action="store_true")
+    s_warm.add_argument(
+        "--nudge-only",
+        action="store_true",
+        help="Skip card injection and emit only the cooldown-gated hygiene nudge.",
+    )
     s_warm.set_defaults(func=_cmd_warmup)
 
     s_sync = sub.add_parser("sync", help="Incrementally index global/trusted memories, sessions, and collections.")

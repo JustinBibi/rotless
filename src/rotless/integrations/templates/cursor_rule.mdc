@@ -5,8 +5,8 @@ alwaysApply: true
 
 # Project Memory (`rotless`)
 
-- Recall existing pitfalls and architecture decisions before making changes: `rotless search "<topic>"`
-- Record verified project lessons with optional code anchors (never commit secrets or local paths): `rotless add "<lesson>" --tags "<tags>" --anchors "src/file.py::Symbol" --local --verified` — prefer the optional `Cue – Lesson – Evidence` structure (`## Cue`, `## Lesson`, `## Evidence`) when distilling cards
+- Recall existing pitfalls and decisions before making changes — and immediately after 2 consecutive failures on the same error: `rotless search "<topic>"`
+- Record only high-signal, non-obvious lessons that turn into an actionable defensive check (never code-obvious trivia, secrets, or local paths): `rotless add "<lesson>" --tags "<tags>" --anchors "src/file.py::Symbol" --local --verified` — prefer `Cue – Lesson – Evidence` (`## Cue`, `## Lesson`, `## Evidence`)
 - Edit, archive, evolve, or re-verify cards rather than duplicating: `rotless edit <id> --title "..." --verify` / `rotless archive <id>` / `rotless supersede <old_id> "<new truth>" --apply` / `rotless verify <id>`
 - Graduate personal lessons into the repo safely: `rotless promote <id>` (inspect preview, then `--apply`)
 - Triage inbox & vault hygiene conversationally when asked (or on a warmup nudge): run `rotless review --json --project` / `rotless lint --json`, compare `similar_cards` side-by-side, then batch-apply after one confirmation
