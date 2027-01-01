@@ -615,3 +615,35 @@ def test_warmup_nudge_only_skips_cards_and_injections(
     assert "mode=nudge-only" in cli_out
     assert "nudge=cooldown" in cli_out
     assert "suppressed by --explain" in cli_out
+
+
+def test_resolve_warmup_cwd_silent_open_stdin_does_not_block(monkeypatch, tmp_path: Path) -> None:
+    # Agent exec environments may provide an open-but-silent stdin pipe:
+    # no hook payload and no EOF. resolve_warmup_cwd must not block on read().
+    import os
+
+    from rotless.warmup import resolve_warmup_cwd
+
+    read_fd, write_fd = os.pipe()
+    try:
+        with os.fdopen(read_fd, "r", encoding="utf-8") as fake_stdin:
+            monkeypatch.setattr("sys.stdin", fake_stdin)
+            monkeypatch.chdir(tmp_path)
+            start = time.monotonic()
+            assert resolve_warmup_cwd() == tmp_path
+            assert time.monotonic() - start < 1.0
+    finally:
+        os.close(write_fd)
+
+
+def test_resolve_warmup_cwd_hook_payload_still_read(monkeypatch, tmp_path: Path) -> None:
+    import os
+
+    from rotless.warmup import resolve_warmup_cwd
+
+    read_fd, write_fd = os.pipe()
+    os.write(write_fd, json.dumps({"cwd": str(tmp_path)}).encode("utf-8"))
+    os.close(write_fd)
+    with os.fdopen(read_fd, "r", encoding="utf-8") as fake_stdin:
+        monkeypatch.setattr("sys.stdin", fake_stdin)
+        assert resolve_warmup_cwd() == tmp_path

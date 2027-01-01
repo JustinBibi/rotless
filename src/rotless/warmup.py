@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import select
 import shutil
 import subprocess
 import sys
@@ -207,6 +208,17 @@ def resolve_warmup_cwd(explicit_cwd: str | Path | None = None) -> Path:
         return Path(str(explicit_cwd)).expanduser()
     if not sys.stdin.isatty():
         try:
+            # Agent exec environments may hand us an open-but-silent stdin pipe
+            # (no hook payload, no EOF); a bare read() would block forever.
+            # Hook runners write the payload before/while we start, so only
+            # read when data (or EOF) is already pending, with a brief grace
+            # period for a payload still in flight.
+            try:
+                readable, _, _ = select.select([sys.stdin], [], [], 0.01)
+            except (OSError, ValueError):
+                readable = [sys.stdin]
+            if not readable:
+                return Path.cwd()
             raw = sys.stdin.read(65536).strip()
             if raw.startswith("{"):
                 payload = json.loads(raw)
